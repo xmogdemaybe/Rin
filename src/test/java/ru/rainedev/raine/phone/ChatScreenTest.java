@@ -302,6 +302,95 @@ class ChatScreenTest {
         assertTrue(result.text().contains("на Марсе нашли лёд"), result.text());
     }
 
+    /** Серия одинакового спама сворачивается в один тег с repeat_count и без подсказки о цитатах. */
+    @Test
+    void collapsesRepeatedSpamAndMarksAllOriginalsSeen() {
+        TdApi.Chat dm = chat(1L, "John", new TdApi.ChatTypePrivate(JOHN));
+        TdApi.Message m1 = message(600L, "ау");
+        TdApi.Message m2 = message(601L, "АУ");
+        TdApi.Message m3 = message(602L, "  ау  ");
+
+        ChatScreen.Screen first = screen.render(dm, List.of(m1, m2, m3), view);
+
+        assertTrue(first.text().contains("repeat_count=\"3\""), first.text());
+        assertTrue(first.text().contains("message_id=\"602\""), first.text());
+        assertFalse(first.text().contains("message_id=\"600\""), first.text());
+        assertFalse(first.text().contains("message_id=\"601\""), first.text());
+        assertFalse(first.text().contains("reply_to_message_id"),
+                "одна свёрнутая серия — это одна реплика, а не пачка мыслей: " + first.text());
+
+        ChatScreen.Screen second = screen.render(dm, List.of(m1, m2, m3, message(603L, "ты тут?")), view);
+
+        assertTrue(second.text().contains("ты тут?"), second.text());
+        assertFalse(second.text().contains("message_id=\"600\""), second.text());
+        assertFalse(second.text().contains("message_id=\"601\""), second.text());
+        assertFalse(second.text().contains("message_id=\"602\""), second.text());
+        assertTrue(second.text().contains("3 messages of this chat are not repeated"), second.text());
+    }
+
+    /** Три одинаковых стикера подряд разбираются зрением только один раз. */
+    @Test
+    void describesCollapsedStickersOnlyOnce() {
+        List<Long> described = new ArrayList<>();
+        MediaDescriber media = message -> {
+            described.add(message.id);
+            return "Кот машет лапкой";
+        };
+        ChatScreen mediaScreen = new ChatScreen(new MessageFormatter(
+                id -> id == JOHN ? "John" : "Raine",
+                MessageFormatter.ReplyLookup.NONE,
+                media,
+                MessageEdits.NONE,
+                MessageFormatter.LinkLookup.NONE), prompts);
+        TdApi.Chat dm = chat(1L, "John", new TdApi.ChatTypePrivate(JOHN));
+
+        ChatScreen.Screen result = mediaScreen.render(dm, List.of(
+                sticker(700L, 55),
+                sticker(701L, 55),
+                sticker(702L, 55)), view);
+
+        assertEquals(List.of(702L), described);
+        assertTrue(result.text().contains("repeat_count=\"3\""), result.text());
+    }
+
+    /** Если позже поправят ранний схлопнутый дубль, следующий снимок покажет дифф. */
+    @Test
+    void remembersBaselineOfCollapsedMessagesForLaterEdits() {
+        MessageEdits edits = new MessageEdits();
+        ChatScreen editScreen = new ChatScreen(new MessageFormatter(
+                id -> id == JOHN ? "John" : "Raine",
+                MessageFormatter.ReplyLookup.NONE,
+                MediaDescriber.NONE,
+                edits,
+                MessageFormatter.LinkLookup.NONE), prompts);
+        TdApi.Chat dm = chat(1L, "John", new TdApi.ChatTypePrivate(JOHN));
+        TdApi.Message m1 = message(800L, "привет");
+        TdApi.Message m2 = message(801L, "привет");
+        TdApi.Message m3 = message(802L, "привет");
+        editScreen.render(dm, List.of(m1, m2, m3), view);
+
+        TdApi.Message edited = message(800L, "привет, я про другое");
+        edited.editDate = 1_780_000_500;
+        ChatScreen.Screen second = editScreen.render(dm, List.of(edited, m2, m3), view);
+
+        assertTrue(second.text().contains("<edited>"), second.text());
+        assertTrue(second.text().contains("<was>привет</was>"), second.text());
+        assertTrue(second.text().contains("<now>привет, я про другое</now>"), second.text());
+    }
+
+    private static TdApi.Message sticker(long id, int fileId) {
+        TdApi.Sticker sticker = new TdApi.Sticker();
+        sticker.sticker = new TdApi.File();
+        sticker.sticker.id = fileId;
+        TdApi.Message message = new TdApi.Message();
+        message.id = id;
+        message.chatId = 1L;
+        message.date = 1_780_000_000;
+        message.senderId = new TdApi.MessageSenderUser(JOHN);
+        message.content = new TdApi.MessageSticker(sticker, false);
+        return message;
+    }
+
     /** Раскрыватель ссылок, который помнит, что ему показали, и ничего не спрашивает. */
     private static final class RecordingLinks implements MessageFormatter.LinkLookup {
 

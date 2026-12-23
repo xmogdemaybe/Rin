@@ -100,6 +100,10 @@ public final class MessageFormatter {
         return format(message, view, "message", "");
     }
 
+    String format(TdApi.Message message, ChatView view, int repeatCount) {
+        return format(message, view, "message", repeatAttribute(repeatCount));
+    }
+
     /**
      * @param isTarget пометка «вот это искали» ставится атрибутом в самом теге,
      *                 а не строкой сверху: так она не путается с содержимым
@@ -117,6 +121,23 @@ public final class MessageFormatter {
     public String formatBriefly(TdApi.Message message, ChatView view) {
         return new MessageFormatter(names, replies, MediaDescriber.NONE, edits, LinkLookup.NONE)
                 .format(message, view);
+    }
+
+    String formatBriefly(TdApi.Message message, ChatView view, int repeatCount) {
+        return new MessageFormatter(names, replies, MediaDescriber.NONE, edits, LinkLookup.NONE)
+                .format(message, view, repeatCount);
+    }
+
+    void rememberCollapsed(TdApi.Message message) {
+        if (message.isOutgoing) {
+            return;
+        }
+        // та же обработка, что в format(): иначе следующая правка свернётся без корректного <was>
+        edits.remember(message.chatId, message.id, ControlMarkers.sanitize(content(message.content)));
+    }
+
+    private static String repeatAttribute(int repeatCount) {
+        return repeatCount > 1 ? " repeat_count=\"" + repeatCount + '"' : "";
     }
 
     private String format(TdApi.Message message, ChatView view, String tag) {

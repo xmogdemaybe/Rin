@@ -107,6 +107,10 @@ public final class ChatScreen {
             }
         }
         int skipped = messages.size() - fresh.size();
+        List<SpamCollapse.Group> groups = SpamCollapse.collapse(fresh);
+        List<TdApi.Message> representatives = groups.stream()
+                .map(SpamCollapse.Group::representative)
+                .toList();
 
         StringBuilder text = new StringBuilder(
                 (SCREEN_HEAD + " \"%s\" in Telegram. You see last messages:\n")
@@ -122,25 +126,32 @@ public final class ChatScreen {
 
         // вложения свежих сообщений разглядываются заранее и все сразу: по одному
         // это минута молчания, пока собеседник смотрит на непрочитанное
-        int from = Math.max(0, fresh.size() - recentDepth);
-        List<TdApi.Message> recent = fresh.subList(from, fresh.size());
+        int from = Math.max(0, representatives.size() - recentDepth);
+        List<TdApi.Message> recent = representatives.subList(from, representatives.size());
         MediaAhead.look(formatter.media(), recent);
         // ссылки раскрываются тем же приёмом и тоже только у свежих сообщений:
         // краткая разметка старых чужие посты за собой не тянет
         formatter.links().lookAhead(recent);
 
-        for (TdApi.Message message : fresh) {
+        for (SpamCollapse.Group group : groups) {
+            TdApi.Message message = group.representative();
             String rendered = recent.contains(message)
-                    ? formatter.format(message, view)
-                    : formatter.formatBriefly(message, view);
+                    ? formatter.format(message, view, group.count())
+                    : formatter.formatBriefly(message, view, group.count());
             for (HistoryNote note : notes) {
                 rendered = note.addTo(chat, message, rendered);
             }
             text.append(rendered);
-            seen.put(message.id, message.editDate);
+            List<TdApi.Message> originals = group.originals();
+            for (int i = 0; i < originals.size() - 1; i++) {
+                formatter.rememberCollapsed(originals.get(i));
+            }
+            for (TdApi.Message original : originals) {
+                seen.put(original.id, original.editDate);
+            }
         }
 
-        text.append(unreadHint(fresh, view));
+        text.append(unreadHint(representatives, view));
         text.append(instructions(chat, kind));
         return new Screen(text.toString(), kind);
     }

@@ -7,8 +7,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
+import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.Random;
 import java.util.random.RandomGenerator;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -243,5 +245,68 @@ class RestTest {
         FakeSleeper longSleeper = new FakeSleeper(longClock);
         new Rest(new FixedRandom(0.0, 45), longClock, longSleeper).maybeRest();
         assertEquals(START.plus(Duration.ofMinutes(45)), longClock.instant());
+    }
+
+    private static NightSleep nightWindow(Clock clock) {
+        return new NightSleep(LocalTime.of(23, 0), LocalTime.of(23, 0),
+                LocalTime.of(6, 0), LocalTime.of(6, 0), clock, new Random(1));
+    }
+
+    @Test
+    @Timeout(5)
+    void wakingFromNightSleepSetsOneShotFlag() {
+        ManualClock clock = new ManualClock();
+        FakeSleeper sleeper = new FakeSleeper(clock);
+        Rest rest = new Rest(new FixedRandom(0.9, 0), clock, sleeper);
+        rest.night(nightWindow(clock));
+        sleeper.afterSleep = rest::wakeUp;
+
+        rest.maybeRest();   // прощание
+        rest.maybeRest();   // уход в ночь и пробуждение
+
+        assertTrue(rest.consumeWokenFromNightSleep(), "пробуждение из ночного сна выставляет сонный флаг");
+        assertFalse(rest.consumeWokenFromNightSleep(), "флаг одноразовый");
+    }
+
+    @Test
+    @Timeout(5)
+    void daytimeNapOrWakeUpWhileAwakeDoesNotSetNightWakeFlag() {
+        ManualClock napClock = new ManualClock();
+        FakeSleeper napSleeper = new FakeSleeper(napClock);
+        Rest napRest = new Rest(new FixedRandom(0.0, 15), napClock, napSleeper);
+        napSleeper.afterSleep = napRest::wakeUp;
+        napRest.maybeRest();
+        assertFalse(napRest.consumeWokenFromNightSleep(), "дневная отлучка не ставит ночной флаг");
+
+        ManualClock awakeClock = new ManualClock();
+        FakeSleeper awakeSleeper = new FakeSleeper(awakeClock);
+        Rest awakeRest = new Rest(new FixedRandom(0.9, 0), awakeClock, awakeSleeper);
+        awakeRest.night(nightWindow(awakeClock));
+        awakeRest.wakeUp();
+        awakeRest.maybeRest();   // прощание
+        awakeRest.maybeRest();   // pre-check awoken, в сон не уходила
+        assertFalse(awakeRest.consumeWokenFromNightSleep(), "wakeUp до сна не считается пробуждением");
+    }
+
+    @Test
+    @Timeout(5)
+    void naturalMorningWakeOrDaytimeClearsNightWakeFlag() {
+        ManualClock morningClock = new ManualClock();
+        FakeSleeper morningSleeper = new FakeSleeper(morningClock);
+        Rest morningRest = new Rest(new FixedRandom(0.9, 0), morningClock, morningSleeper);
+        morningRest.night(nightWindow(morningClock));
+        morningRest.maybeRest();   // прощание
+        morningRest.maybeRest();   // доспала до утра сама
+        assertFalse(morningRest.consumeWokenFromNightSleep(), "естественный подъём утром не ставит флаг");
+
+        ManualClock lateClock = new ManualClock();
+        FakeSleeper lateSleeper = new FakeSleeper(lateClock);
+        Rest lateRest = new Rest(new FixedRandom(0.9, 0), lateClock, lateSleeper);
+        lateRest.night(nightWindow(lateClock));
+        lateSleeper.afterSleep = lateRest::wakeUp;
+        lateRest.maybeRest();   // прощание
+        lateRest.maybeRest();   // разбудили ночью
+        lateClock.advance(Duration.ofHours(7));   // уже 07:00 — утро
+        assertFalse(lateRest.consumeWokenFromNightSleep(), "вне ночного окна сонный флаг не отдаётся");
     }
 }

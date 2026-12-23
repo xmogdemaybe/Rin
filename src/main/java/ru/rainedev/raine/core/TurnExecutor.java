@@ -9,6 +9,7 @@ import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
@@ -96,7 +97,7 @@ final class TurnExecutor {
      * сообщению хода, а не к системному промпту: неизменный префикс запроса
      * должен оставаться байт в байт, иначе кэш посредника не срабатывает.
      */
-    private volatile Supplier<String> surroundings = () -> "";
+    private volatile Function<Notification, String> surroundings = ignored -> "";
 
     /**
      * Откуда чат уведомления и насколько он закрыт. Спрашивается в тот момент,
@@ -198,6 +199,10 @@ final class TurnExecutor {
     }
 
     void surroundings(Supplier<String> suffix) {
+        surroundings(ignored -> suffix.get());
+    }
+
+    void surroundings(Function<Notification, String> suffix) {
         this.surroundings = suffix;
     }
 
@@ -488,7 +493,7 @@ final class TurnExecutor {
             } else {
                 text = opened;
             }
-            String suffix = surroundings.get();
+            String suffix = surroundings.apply(notification);
             String around = suffix == null || suffix.isBlank() ? "" : "\n" + suffix.strip();
             Message screen = Message.user(text + "\nCurrent time: " + Instant.now() + " UTC" + around);
             synchronized (contextLock) {

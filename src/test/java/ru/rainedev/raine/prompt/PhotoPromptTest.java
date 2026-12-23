@@ -107,4 +107,19 @@ class PhotoPromptTest {
             assertFalse(text.contains(trait), "примета конкретного персонажа в общем шаблоне: " + trait);
         }
     }
+
+    /** Уменьшение картинок и кадров видео намеренное — модель не должна жаловаться на качество. */
+    @Test
+    void photoAndVideoTemplatesNoteIntentionalDownscale() throws IOException {
+        String photo = template();
+        assertTrue(photo.contains("Images are intentionally downscaled before analysis to save bandwidth; "
+                        + "do not comment on compression artifacts or low resolution unless key text is genuinely unreadable."),
+                "в photo_to_text.md нет правила про намеренное сжатие");
+
+        String video = Files.readString(Path.of("prompts-example", "video_frame_to_text.md"));
+        assertTrue(video.startsWith("---\n"), "в video_frame_to_text.md должен сохраниться YAML-заголовок");
+        assertTrue(video.contains("Frames are intentionally downscaled; ignore compression or low resolution "
+                        + "unless key text is genuinely unreadable."),
+                "в video_frame_to_text.md нет фразы про намеренное сжатие");
+    }
 }

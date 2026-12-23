@@ -80,6 +80,7 @@ public class Rest {
     /** Уснула или проснулась — по этому меняется статус «в сети». */
     private java.util.function.Consumer<Boolean> onStateChange = resting -> { };
     private final AtomicBoolean awoken = new AtomicBoolean();
+    private final AtomicBoolean wokenFromNightSleep = new AtomicBoolean();
     private volatile boolean resting;
 
     /** Пора закрываться: спать больше незачем, и досыпать тем более. */
@@ -142,6 +143,14 @@ public class Rest {
         return resting;
     }
 
+    /** Одноразовый признак: её разбудили именно из ночного сна, и ночь ещё не кончилась. */
+    public boolean consumeWokenFromNightSleep() {
+        if (!wokenFromNightSleep.getAndSet(false)) {
+            return false;
+        }
+        return night != null && night.untilMorning().isPresent();
+    }
+
     /** Зовётся из другого потока, когда пришло сообщение от владельца. */
     public void wakeUp() {
         if (resting) {
@@ -171,6 +180,7 @@ public class Rest {
         deferSince = null;
         patienceOver = false;
         farewellDone = false;
+        wokenFromNightSleep.set(false);
         if (!dayNaps || aliveTalk.getAsBoolean()) {
             return;
         }
@@ -255,6 +265,7 @@ public class Rest {
         log.info("Ухожу {} — на {} мин", reason, duration.toMinutes());
 
         resting = true;
+        wokenFromNightSleep.set(false);
         onStateChange.accept(true);
         try {
             Duration remaining = duration;
@@ -275,7 +286,9 @@ public class Rest {
             }
             while (!remaining.isZero() && !remaining.isNegative()) {
                 if (awoken.get()) {
-                    if (!night) {
+                    if (night) {
+                        wokenFromNightSleep.set(true);
+                    } else {
                         awoken.set(false);
                     }
                     log.info("Вернулась раньше — меня позвали");
@@ -290,7 +303,9 @@ public class Rest {
                 remaining = remaining.minus(step);
             }
             if (awoken.get()) {
-                if (!night) {
+                if (night) {
+                    wokenFromNightSleep.set(true);
+                } else {
                     awoken.set(false);
                 }
                 log.info("Вернулась раньше — меня позвали");
@@ -302,6 +317,7 @@ public class Rest {
             }
             log.info("Вернулась");
             if (night) {
+                wokenFromNightSleep.set(false);
                 // проснулась сама, ко времени: редко, но можно и первой поприветствовать близких
                 try {
                     seenMorning.run();

@@ -11,6 +11,7 @@ import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.function.LongFunction;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
@@ -158,6 +159,11 @@ public final class NotificationLoop {
 
     /** Откуда брать окружение хода: время суток и погоду. */
     public void surroundings(Supplier<String> suffix) {
+        turns.surroundings(suffix);
+    }
+
+    /** Откуда брать окружение хода с учётом того, кто и зачем его начал. */
+    public void surroundings(Function<Notification, String> suffix) {
         turns.surroundings(suffix);
     }
 

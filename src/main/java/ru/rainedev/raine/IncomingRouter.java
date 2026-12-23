@@ -135,7 +135,7 @@ final class IncomingRouter {
         }
 
         long senderId = message.senderId instanceof TdApi.MessageSenderUser user ? user.userId : 0L;
-        if (senderId == config.ownerId() && w.rest() != null) {
+        if (senderId == config.ownerId() && w.rest() != null && !isOwnerCommand(message, senderId)) {
             w.rest().wakeUp();   // сообщение владельца поднимает, даже если она отошла
         }
         Thread.ofVirtual().name("rin-incoming").start(() -> {
@@ -259,12 +259,16 @@ final class IncomingRouter {
     }
 
     /** Команды владельца — короткие служебные вопросы, ради них будить модель незачем. */
-    private boolean handledAsCommand(Wiring w, TdApi.Message message, long senderId) {
+    boolean isOwnerCommand(TdApi.Message message, long senderId) {
         if (senderId != config.ownerId() || !(message.content instanceof TdApi.MessageText text)) {
             return false;
         }
         String command = text.text.text.strip().toLowerCase();
-        if (!command.equals("/version")) {
+        return command.equals("/version");
+    }
+
+    private boolean handledAsCommand(Wiring w, TdApi.Message message, long senderId) {
+        if (!isOwnerCommand(message, senderId)) {
             return false;
         }
         String answer = "Версия %s, Java %s, дневник: %d записей"

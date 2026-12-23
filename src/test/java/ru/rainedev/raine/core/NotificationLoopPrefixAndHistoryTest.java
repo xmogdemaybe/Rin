@@ -17,6 +17,7 @@ import static ru.rainedev.raine.core.LoopTestHarness.withText;
 import static ru.rainedev.raine.core.LoopTestHarness.withToolCalls;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Test;
 import ru.rainedev.raine.core.LoopTestHarness.RotatingMemory;
 import ru.rainedev.raine.core.LoopTestHarness.ScriptedLlm;
@@ -424,6 +425,51 @@ class NotificationLoopPrefixAndHistoryTest {
                 "прежнее окружение остаётся: " + users.getFirst());
         assertTrue(users.getLast().contains("<around_you>"),
                 "новое окружение на месте: " + users.getLast());
+    }
+
+    @Test
+    void sleepyNoteRidesOnlyTheWokenOwnerIncomingTurnWithoutRewritingPrefix() {
+        long ownerId = 42L;
+        String note = "[сейчас ночь, тебя разбудил создатель — ты только что спала]";
+        AtomicBoolean woken = new AtomicBoolean(true);
+        ScriptedLlm llm = new ScriptedLlm();
+        llm.willRespond(finishing());
+        llm.willRespond(finishing());
+        llm.willRespond(finishing());
+        llm.willRespond(finishing());
+        NotificationLoop loop = loopWith(llm, new Toolbox());
+        loop.surroundings(notification -> {
+            String base = "<around_you>\nСейчас ночь, 03:10.\n</around_you>";
+            if (notification.trigger() == Notification.Trigger.INCOMING
+                    && notification.personId() == ownerId
+                    && woken.getAndSet(false)) {
+                return base + "\n" + note;
+            }
+            return base;
+        });
+
+        loop.process(new Notification("чужое сообщение").about(99L));
+        List<Message> afterStranger = loop.context();
+        loop.process(new Notification("порыв владельцу").about(ownerId).onOwnInitiative());
+        List<Message> afterImpulse = loop.context();
+        loop.process(new Notification("сообщение владельца").about(ownerId));
+        List<Message> afterOwner = loop.context();
+        loop.process(new Notification("второе сообщение владельца").about(ownerId));
+        List<Message> afterFollowUp = loop.context();
+
+        assertEquals(afterStranger, afterImpulse.subList(0, afterStranger.size()));
+        assertEquals(afterImpulse, afterOwner.subList(0, afterImpulse.size()));
+        assertEquals(afterOwner, afterFollowUp.subList(0, afterOwner.size()), "ранний префикс не переписывается");
+
+        List<String> users = afterFollowUp.stream()
+                .filter(message -> message.role() == Message.Role.USER)
+                .map(Message::content)
+                .toList();
+        assertFalse(llm.seenContexts.get(1).getLast().content().contains(note),
+                "порыв не получает сонную пометку: " + llm.seenContexts.get(1).getLast().content());
+        assertFalse(users.get(0).contains(note), "чужой ход не получает сонную пометку");
+        assertTrue(users.get(1).endsWith(note), "ход владельца получает пометку в хвосте: " + users.get(1));
+        assertFalse(users.get(2).contains(note), "повторный ход владельца пометку не получает");
     }
 
     @Test

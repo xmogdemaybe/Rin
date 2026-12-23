@@ -12,6 +12,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import ru.rainedev.raine.config.Config;
 import ru.rainedev.raine.core.Goodnights;
+import ru.rainedev.raine.core.Notification;
 import ru.rainedev.raine.core.NotificationLoop;
 import ru.rainedev.raine.core.NoticeWindow;
 import ru.rainedev.raine.core.Rest;
@@ -382,6 +383,18 @@ public final class RaineApp implements AutoCloseable {
         return new MemoryBundle(diary, always, recall, traitSignals, trust, workingMemory);
     }
 
+    private String surroundingsFor(Notification notification) {
+        String base = around.asPromptSuffix();
+        if (notification.trigger() == Notification.Trigger.INCOMING
+                && notification.personId() == config.ownerId()
+                && rest != null
+                && rest.consumeWokenFromNightSleep()) {
+            String note = "[сейчас ночь, тебя разбудил создатель — ты только что спала]";
+            return base == null || base.isBlank() ? note : base.strip() + "\n" + note;
+        }
+        return base;
+    }
+
     private LoopMemory wireLoopAndMemory(Prompts prompts, LlmClient llm,
                                          MediaAndTools media, MemoryBundle mem) {
         loop = new NotificationLoop(
@@ -392,7 +405,7 @@ public final class RaineApp implements AutoCloseable {
                 mem.always(), config.contextTokenLimit());
         // окружение меняется каждый час, а системный промпт обязан оставаться
         // неизменным префиксом запроса: оно едет в хвосте нового сообщения хода
-        loop.surroundings(around::asPromptSuffix);
+        loop.surroundings(this::surroundingsFor);
         // доверие смягчает поведение: на ходу разговора она знает, кому отвечает,
         // и строка об этом человеке стоит в промпте, а не в контексте
         loop.aboutPerson(id -> settings.current().trustLedgerEnabled() ? mem.trust().aboutPerson(id) : "");
