@@ -126,23 +126,22 @@ public final class RaineApp implements AutoCloseable {
         // Telegram подтверждает отправку отдельным событием и только там называет
         // настоящий номер сообщения
         builder.addUpdateHandler(TdApi.UpdateMessageSendSucceeded.class,
-                update -> telegram.onSendSucceeded(update.message.chatId, update.oldMessageId, update.message.id));
+                update -> onMessageSendSucceeded(this.telegram, update));
         builder.addUpdateHandler(TdApi.UpdateMessageSendFailed.class,
-                update -> telegram.onSendFailed(update.oldMessageId,
-                        update.error == null ? "причина неизвестна" : update.error.message));
+                update -> onMessageSendFailed(this.telegram, update));
         // собеседник поправил сообщение: кэш сообщений протух, иначе ещё несколько
         // секунд читали бы старую версию вместо новой
         builder.addUpdateHandler(TdApi.UpdateMessageEdited.class,
-                update -> telegram.forgetMessage(update.chatId, update.messageId));
+                update -> onMessageEdited(this.telegram, update));
         // реакцию поставили или сняли: отдельного уведомления модели про неё нет
         // намеренно — реакции сыплются пачками, и каждое обернулось бы лишним
         // пробуждением; но список отреагировавших в кэше протух
         builder.addUpdateHandler(TdApi.UpdateMessageInteractionInfo.class,
-                update -> telegram.forgetMessage(update.chatId, update.messageId));
+                update -> onMessageInteractionInfo(this.telegram, update));
         // непрочитанные реакции TDLib обновляет своим событием — без него кэш
         // ещё несколько секунд отдавал бы устаревшие имена отреагировавших
         builder.addUpdateHandler(TdApi.UpdateMessageUnreadReactions.class,
-                update -> telegram.forgetMessage(update.chatId, update.messageId));
+                update -> onMessageUnreadReactions(this.telegram, update));
         // лента историй приходит только так: запроса «покажи все истории» у Telegram нет
         builder.addUpdateHandler(TdApi.UpdateChatActiveStories.class,
                 update -> stories.onChanged(update.activeStories));
@@ -150,6 +149,32 @@ public final class RaineApp implements AutoCloseable {
         // как только клиент есть, первым делом ставим прокси: в сети, где
         // Telegram заблокирован, без него не дойти даже до кода подтверждения
         TelegramProxy.setup(client, config.telegramProxy());
+    }
+
+    static void onMessageSendSucceeded(Telegram telegram, TdApi.UpdateMessageSendSucceeded update) {
+        if (telegram == null || update == null || update.message == null) return;
+        telegram.onSendSucceeded(update.message.chatId, update.oldMessageId, update.message.id);
+    }
+
+    static void onMessageSendFailed(Telegram telegram, TdApi.UpdateMessageSendFailed update) {
+        if (telegram == null || update == null) return;
+        telegram.onSendFailed(update.oldMessageId,
+                update.error == null ? "причина неизвестна" : update.error.message);
+    }
+
+    static void onMessageEdited(Telegram telegram, TdApi.UpdateMessageEdited update) {
+        if (telegram == null || update == null) return;
+        telegram.forgetMessage(update.chatId, update.messageId);
+    }
+
+    static void onMessageInteractionInfo(Telegram telegram, TdApi.UpdateMessageInteractionInfo update) {
+        if (telegram == null || update == null) return;
+        telegram.forgetMessage(update.chatId, update.messageId);
+    }
+
+    static void onMessageUnreadReactions(Telegram telegram, TdApi.UpdateMessageUnreadReactions update) {
+        if (telegram == null || update == null) return;
+        telegram.forgetMessage(update.chatId, update.messageId);
     }
 
     public SimpleTelegramClient client() {
