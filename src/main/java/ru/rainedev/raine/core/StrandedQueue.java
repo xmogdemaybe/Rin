@@ -7,6 +7,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.List;
+import java.util.function.Consumer;
 
 /**
  * Уведомления, которым не досталось ответа: попытки кончились раньше, чем
@@ -117,15 +118,16 @@ final class StrandedQueue<T> {
     }
 
     /** Эндпоинт ожил — возвращаем в очередь всё, что не досказали. */
-    List<Notification> releaseStranded() {
-        List<Notification> released = new ArrayList<>();
+    int releaseStranded(Consumer<Notification> enqueue) {
+        int count;
         synchronized (strandedLock) {
+            count = stranded.size();
             while (!stranded.isEmpty()) {
-                released.add(stranded.removeFirst().notification());
+                enqueue.accept(stranded.removeFirst().notification());
             }
             resetStrandedBackoffLocked();
         }
-        return released;
+        return count;
     }
 
     List<Notification> expireStranded() {

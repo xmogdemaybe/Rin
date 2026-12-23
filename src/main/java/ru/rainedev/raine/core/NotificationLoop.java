@@ -558,12 +558,9 @@ public final class NotificationLoop {
 
     /** Эндпоинт ожил — возвращаем в очередь всё, что не досказали. */
     private void releaseStranded() {
-        List<Notification> released = stranded.releaseStranded();
-        for (Notification notification : released) {
-            queue.addLast(notification);
-        }
-        if (!released.isEmpty()) {
-            log.info("Модель снова отвечает — возвращаю к разговору {} уведомл.", released.size());
+        int count = stranded.releaseStranded(queue::addLast);
+        if (count > 0) {
+            log.info("Модель снова отвечает — возвращаю к разговору {} уведомл.", count);
         }
     }
 
