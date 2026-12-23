@@ -240,7 +240,6 @@ public final class NotificationLoop {
         } catch (RuntimeException e) {
             log.warn("Разговор при остановке не доехал в дневник: {}", e.getMessage());
         }
-        stopped.countDown();
     }
 
     /** Для проверок: как долго молчание считается тишиной. */
@@ -352,7 +351,11 @@ public final class NotificationLoop {
         try {
             runUntilStopped();
         } finally {
-            abandonAllStranded("бот остановился");
+            try {
+                abandonAllStranded("бот остановился");
+            } finally {
+                stopped.countDown();
+            }
         }
     }
 
@@ -419,10 +422,10 @@ public final class NotificationLoop {
                     stranded.requeueProbeOnInterrupt(probing);
                 }
                 Thread.currentThread().interrupt();
-                stopped.countDown();
                 return;
             } catch (RuntimeException e) {
                 if (Fatal.check(e)) {
+                    finish();
                     return;
                 }
                 if (probing != null) {
@@ -454,11 +457,6 @@ public final class NotificationLoop {
                 recoverFrom(e);
             }
         }
-        // Поток прервали, не дожидаясь конца: пауза между попытками умеет
-        // просыпаться на остановку, но флаг прерывания всё равно может решить
-        // исход раньше. Остановившейся стороне об этом тоже надо знать, иначе
-        // выключение будет ждать свой двухминутный предел впустую.
-        stopped.countDown();
     }
 
     /** Обработка одного уведомления целиком — до wait/pause. */

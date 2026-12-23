@@ -84,7 +84,7 @@ final class StrandedQueue<T> {
             if (inFlightProbe != null && inFlightProbe.text().contains(substring)) {
                 inFlightProbeDiscarded = true;
             }
-            if (stranded.isEmpty()) {
+            if (stranded.isEmpty() && !hasActiveProbeLocked()) {
                 resetStrandedBackoffLocked();
             }
         }
@@ -103,7 +103,7 @@ final class StrandedQueue<T> {
             while (stranded.size() >= STRANDED_LIMIT) {
                 forgotten.add(stranded.removeFirst().notification());
             }
-            if (stranded.isEmpty()) {
+            if (stranded.isEmpty() && !hasActiveProbeLocked()) {
                 strandedProbeAttempt = 1;
                 nextStrandedProbeAt = now.plus(strandedProbePause);
             } else {
@@ -142,7 +142,7 @@ final class StrandedQueue<T> {
                 expired.add(entry.notification());
                 return true;
             });
-            if (stranded.isEmpty()) {
+            if (stranded.isEmpty() && !hasActiveProbeLocked()) {
                 resetStrandedBackoffLocked();
             }
         }
@@ -165,7 +165,10 @@ final class StrandedQueue<T> {
 
     long pollTimeoutMillis(Duration idleCheck) {
         synchronized (strandedLock) {
-            Instant target = nextStrandedProbeAt;
+            if (stranded.isEmpty()) {
+                return idleCheck.toMillis();
+            }
+            Instant target = inFlightProbe == null ? nextStrandedProbeAt : null;
             for (Stranded<T> entry : stranded) {
                 if (target == null || entry.expiresAt().isBefore(target)) {
                     target = entry.expiresAt();
@@ -183,6 +186,10 @@ final class StrandedQueue<T> {
             }
             return Math.max(1L, Duration.between(now, target).toMillis());
         }
+    }
+
+    private boolean hasActiveProbeLocked() {
+        return inFlightProbe != null && !inFlightProbeDiscarded;
     }
 
     private void resetStrandedBackoffLocked() {
@@ -256,6 +263,9 @@ final class StrandedQueue<T> {
             discarded = inFlightProbeDiscarded;
             inFlightProbe = null;
             inFlightProbeDiscarded = false;
+            if (stranded.isEmpty()) {
+                resetStrandedBackoffLocked();
+            }
         }
         return new ProbeFailureOutcome(false, discarded, null);
     }

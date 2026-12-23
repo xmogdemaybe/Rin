@@ -100,6 +100,14 @@ final class MessageTools {
      * показать, к чему относится реплика.
      */
     Tool send(long chatId) {
+        return send(chatId, messageId -> telegram.message(chatId, messageId));
+    }
+
+    /**
+     * @param target как достать сообщение для проверки цитаты: в проверках
+     *               подставляется без клиента Telegram, в работе это запрос к нему
+     */
+    Tool send(long chatId, LongFunction<Optional<TdApi.Message>> target) {
         // счётчик живёт вместе с открытым чатом: в новом разговоре счёт заново
         int[] inARow = {0};
         long[] lastQuoted = {0};
@@ -130,7 +138,7 @@ final class MessageTools {
                         if (invalid != null) {
                             return invalid;
                         }
-                        QuoteCheck quote = resolveQuotedId(chatId, arguments, lastQuoted);
+                        QuoteCheck quote = resolveQuotedId(chatId, arguments, lastQuoted[0], target);
                         if (quote.rejection() != null) {
                             return quote.rejection();
                         }
@@ -142,7 +150,7 @@ final class MessageTools {
                         if (!audioName.isEmpty()) {
                             return sendVoice(chatId, audioName);
                         }
-                        return sendText(chatId, arguments, text, quote.id(), inARow);
+                        return sendText(chatId, arguments, text, quote.id(), inARow, lastQuoted);
                     }
                 });
     }
@@ -186,15 +194,14 @@ final class MessageTools {
         return null;
     }
 
-    private QuoteCheck resolveQuotedId(long chatId, JsonNode arguments, long[] lastQuoted) {
+    private QuoteCheck resolveQuotedId(long chatId, JsonNode arguments, long lastQuoted,
+                                       LongFunction<Optional<TdApi.Message>> target) {
         Long quotedCheck = quotedMessageId(arguments);
-        if (quotedCheck != null && quotedCheck == lastQuoted[0]) {
+        if (quotedCheck != null && quotedCheck == lastQuoted) {
             // на одно и то же сообщение дважды подряд не отвечают
             quotedCheck = null;
-        } else if (quotedCheck != null) {
-            lastQuoted[0] = quotedCheck;
         }
-        if (quotedCheck != null && telegram.message(chatId, quotedCheck).isEmpty()) {
+        if (quotedCheck != null && target.apply(quotedCheck).isEmpty()) {
             // сообщение из другого чата: модель путает чаты, а цитата
             // из чужой переписки — это уже утечка личного
             log.warn("Попытка процитировать сообщение {} не из этого чата", quotedCheck);
@@ -277,7 +284,8 @@ final class MessageTools {
         return Tool.Outcome.delivered("Voice message sent.");
     }
 
-    private Tool.Outcome sendText(long chatId, JsonNode arguments, String text, Long quotedCheck, int[] inARow) {
+    private Tool.Outcome sendText(long chatId, JsonNode arguments, String text, Long quotedCheck,
+                                  int[] inARow, long[] lastQuoted) {
         antiRepeat.check(chatId, text);
 
         boolean allowTypos = !"false".equalsIgnoreCase(arguments.path("allow_typos").asText("true"));
@@ -326,7 +334,10 @@ final class MessageTools {
                         + "or the account.");
             }
             anySent = true;
-            quoted = null;   // цитата уместна только у первого сообщения
+            if (quoted != null) {
+                lastQuoted[0] = quoted;
+                quoted = null;   // цитата уместна только у первого сообщения
+            }
             lastSent = sent;
             log.info("Отправлено в чат {}: {}", chatId, slip.text());
             if (screen != null) {

@@ -75,6 +75,8 @@ public final class RaineApp implements AutoCloseable {
 
     private final java.util.concurrent.atomic.AtomicBoolean closing =
             new java.util.concurrent.atomic.AtomicBoolean();
+    private final java.util.concurrent.atomic.AtomicBoolean fatalStopTriggered =
+            new java.util.concurrent.atomic.AtomicBoolean();
 
     /**
      * Всё это создаётся в {@link #start()}, а читается потоком обновлений
@@ -118,7 +120,10 @@ public final class RaineApp implements AutoCloseable {
         // только копит отказы
         ru.rainedev.raine.core.Fatal.handler(error -> {
             log.error("Останавливаюсь: учётная запись недоступна");
-            stopEverything();
+            if (closing.get()) {
+                return;
+            }
+            triggerFatalStop(fatalStopTriggered, this::stopEverything);
         });
         builder.addUpdateHandler(TdApi.UpdateAuthorizationState.class, router::onAuthorizationState);
         builder.addUpdateHandler(TdApi.UpdateConnectionState.class, router::onConnectionState);
@@ -863,6 +868,14 @@ public final class RaineApp implements AutoCloseable {
             case CLOSE_FRIENDS -> "ближнему кругу";
             case CONTACTS -> "только контактам";
         };
+    }
+
+    static void triggerFatalStop(java.util.concurrent.atomic.AtomicBoolean triggered, Runnable stopAction) {
+        if (!triggered.compareAndSet(false, true)) {
+            return;
+        }
+        // остановка не должна ждать саму себя в потоке rin-brain
+        Thread.ofVirtual().name("rin-fatal-stop").start(stopAction);
     }
 
     /** Остановка по непоправимой причине: разбудить main, чтобы процесс завершился. */

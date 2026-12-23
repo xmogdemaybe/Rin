@@ -345,6 +345,40 @@ class LostNotificationTest {
     }
 
     @Test
+    void discardMatchingUnrelatedChatDuringProbeAdvancesBackoffLadder() throws Exception {
+        MutableClock clock = new MutableClock();
+        Instant t0 = clock.instant();
+        BlockingProbeNetwork llm = new BlockingProbeNetwork(12);
+        NotificationLoop loop = new NotificationLoop(llm, () -> "системный промпт", new Toolbox(), 40_000);
+        loop.idleCheck(Duration.ofMillis(10));
+        loop.retryPause(Duration.ofMillis(1));
+        loop.strandedProbePause(Duration.ofMinutes(5));
+        loop.strandedTtl(Duration.ofHours(2));
+        loop.clock(clock);
+        CountDownLatch parked = new CountDownLatch(2);
+        loop.onNotificationDone(ignored -> parked.countDown());
+
+        Thread worker = start(loop);
+        String tagA = ru.rainedev.raine.phone.Notifications.openingTag(777);
+        String tagB = ru.rainedev.raine.phone.Notifications.openingTag(888);
+        loop.submit(new Notification(tagA + "чат А").from(777));
+        loop.submit(new Notification(tagB + "чат Б").from(888));
+        assertTrue(parked.await(5, TimeUnit.SECONDS), "оба уведомления не отложились");
+
+        Duration probeStep = Duration.ofMinutes(5);
+        clock.advance(probeStep);
+        assertTrue(llm.probeStarted.await(5, TimeUnit.SECONDS), "проба чата А не началась");
+
+        loop.discardMatching(tagB);
+        assertEquals(0, loop.strandedCount(), "чат Б должен был удалиться из отложенных");
+        llm.releaseProbe.countDown();
+
+        Instant expectedNext = t0.plus(probeStep).plus(Duration.ofMinutes(10));
+        awaitNextProbe(loop, expectedNext);
+        worker.interrupt();
+    }
+
+    @Test
     void busyEndpointDoesNotWipeTheConversation() throws Exception {
         // в отказе занята модель — и текст её ошибки упоминает json; это про
         // эндпоинт, а не про наш контекст, а живой разговор из-за него терять
@@ -562,15 +596,24 @@ class LostNotificationTest {
     private static final class BlockingProbeNetwork implements LlmClient {
         final CountDownLatch probeStarted = new CountDownLatch(1);
         final CountDownLatch releaseProbe = new CountDownLatch(1);
+        private final int failuresBeforeProbe;
         private final AtomicInteger calls = new AtomicInteger();
+
+        BlockingProbeNetwork() {
+            this(6);
+        }
+
+        BlockingProbeNetwork(int failuresBeforeProbe) {
+            this.failuresBeforeProbe = failuresBeforeProbe;
+        }
 
         @Override
         public ChatResponse chat(String systemPrompt, List<Message> history, JsonNode tools) {
             int call = calls.incrementAndGet();
-            if (call <= 6) {
+            if (call <= failuresBeforeProbe) {
                 throw new UncheckedIOException("Сеть недоступна", new IOException("offline"));
             }
-            if (call == 7) {
+            if (call == failuresBeforeProbe + 1) {
                 probeStarted.countDown();
                 try {
                     assertTrue(releaseProbe.await(5, TimeUnit.SECONDS));

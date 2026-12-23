@@ -190,7 +190,15 @@ final class StoryMediaDescriber {
                              BiFunction<Optional<Integer>, Boolean, String> watch) {
         boolean withSound = content.video == null || !content.video.isAnimation;
         String seen = watch.apply(storyFile(content.video), withSound);
-        return seen == null || seen.isBlank() ? watch.apply(storyFile(content.alternativeVideo), withSound) : seen;
+        if (seen != null && !seen.isBlank()) {
+            return seen;
+        }
+        Optional<Integer> alt = storyFile(content.alternativeVideo);
+        if (alt.isEmpty()) {
+            return "";
+        }
+        String fallback = watch.apply(alt, withSound);
+        return fallback == null ? "" : fallback;
     }
 
     /**
@@ -207,8 +215,7 @@ final class StoryMediaDescriber {
     static String storyVideo(TdApi.StoryContentVideo content, boolean onlyGlance,
                              BiFunction<Optional<Integer>, Boolean, String> watch,
                              Supplier<String> glance) {
-        return storyVideo(content,
-                (file, withSound) -> MediaHelpers.watchOrGlance(onlyGlance, () -> watch.apply(file, withSound), glance));
+        return MediaHelpers.watchOrGlance(onlyGlance, () -> storyVideo(content, watch), glance);
     }
 
     private static Optional<Integer> storyFile(TdApi.StoryVideo video) {
