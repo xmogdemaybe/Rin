@@ -156,6 +156,14 @@ public final class RaineApp implements AutoCloseable {
         return client;
     }
 
+    private record MediaAndTools(AntiRepeat antiRepeat, ChatScreen screen) {}
+
+    private record MemoryBundle(Diary diary, Toolbox always, Recall recall,
+                                ru.rainedev.raine.memory.TraitSignals traitSignals,
+                                TrustLedger trust, WorkingMemory workingMemory) {}
+
+    private record LoopMemory(DiaryMemory diaryMemory, DiaryWriter writer) {}
+
     /** Поднимает всё остальное. Вызывается после того, как клиент авторизовался. */
     public void start() {
         telegram = new Telegram(client, config.character().name());
@@ -170,6 +178,16 @@ public final class RaineApp implements AutoCloseable {
         Prompts prompts = new Prompts(config.promptsDir(), config.character());
         LlmClient llm = new OpenAiCompatibleClient(config);
 
+        MediaAndTools media = initMediaAndTools(prompts, llm);
+        OwnerReports reports = new OwnerReports(
+                config, this::newToolbox, tools, vision, () -> loop, () -> goodnights);
+        MemoryBundle mem = buildToolboxAndMemory(prompts, llm, reports);
+        LoopMemory loopMem = wireLoopAndMemory(prompts, llm, media, mem);
+        configureLiveAndNight(prompts, llm, reports, media, mem, loopMem);
+        startImpulsesAndWorkers(prompts, llm, media, mem, loopMem);
+    }
+
+    private MediaAndTools initMediaAndTools(Prompts prompts, LlmClient llm) {
         // слух — не зрение: голосовое и кружок слушают ушами, и без картинок они
         // остаются слышимыми. Telegram распознаёт речь только за премиум, остальное
         // добирает сама модель — отдельный распознаватель для этого не нужен.
@@ -237,10 +255,10 @@ public final class RaineApp implements AutoCloseable {
         // карточка, раскрытая из сообщения владельца, — его наводка: решение
         // «да, напиши» приходит следующим сообщением, а ссылка уже прочитана
         links.leads(tools.leads());
+        return new MediaAndTools(antiRepeat, screen);
+    }
 
-        OwnerReports reports = new OwnerReports(
-                config, this::newToolbox, tools, vision, () -> loop, () -> goodnights);
-
+    private MemoryBundle buildToolboxAndMemory(Prompts prompts, LlmClient llm, OwnerReports reports) {
         var horde = new ru.rainedev.raine.image.HordeClient(
                 config.camera().baseUrl(), config.camera().apiKey(), config.camera().models(),
                 java.time.Duration.ofMinutes(config.camera().queueMinutes()));
@@ -331,36 +349,40 @@ public final class RaineApp implements AutoCloseable {
         workingMemory.onOverflow(reports::tellOwnerAboutWorkingMemory);
         around = new ru.rainedev.raine.core.Surroundings(
                 config.around().enabled(), config.around().latitude(), config.around().longitude());
+        return new MemoryBundle(diary, always, recall, traitSignals, trust, workingMemory);
+    }
 
+    private LoopMemory wireLoopAndMemory(Prompts prompts, LlmClient llm,
+                                         MediaAndTools media, MemoryBundle mem) {
         loop = new NotificationLoop(
                 llm,
-                () -> prompts.system(workingMemory.asPromptSuffix(loop.audience())
-                        + (settings.current().trustLedgerEnabled() ? trust.asPromptSuffix() : "")
+                () -> prompts.system(mem.workingMemory().asPromptSuffix(loop.audience())
+                        + (settings.current().trustLedgerEnabled() ? mem.trust().asPromptSuffix() : "")
                         + ownChannel.asPromptSuffix(config.channelsPostingEnabled())),
-                always, config.contextTokenLimit());
+                mem.always(), config.contextTokenLimit());
         // окружение меняется каждый час, а системный промпт обязан оставаться
         // неизменным префиксом запроса: оно едет в хвосте нового сообщения хода
         loop.surroundings(around::asPromptSuffix);
         // доверие смягчает поведение: на ходу разговора она знает, кому отвечает,
         // и строка об этом человеке стоит в промпте, а не в контексте
-        loop.aboutPerson(id -> settings.current().trustLedgerEnabled() ? trust.aboutPerson(id) : "");
+        loop.aboutPerson(id -> settings.current().trustLedgerEnabled() ? mem.trust().aboutPerson(id) : "");
         // разговор помнит, откуда в него попали сообщения: дневник получает
         // строжайшую метку из затронутых чатов, и чужая личка не становится общей
         loop.chatOrigin(this::originOfChat);
         tools.onChatEntered(chat -> loop.noteOrigin(originOf(chat)));
         // память режет выдачу по тому, кому она отвечает сейчас, — в коде, а не в
         // промпте: просить чужой секрет у модели можно теми же словами, что и свой
-        loop.trustOf(trust::levelOf);
+        loop.trustOf(mem.trust()::levelOf);
         loop.onGreetingDelivered(notification -> {
             if (notification.greetingKind() != null && goodnights != null) {
                 goodnights.markSent(notification.greetingKind(), notification.personId());
             }
         });
-        DiaryMemory diaryMemory = new DiaryMemory(diary, llm,
+        DiaryMemory diaryMemory = new DiaryMemory(mem.diary(), llm,
                 config.diaryInjectionMaxLength(), config.diaryMinRelatedness());
         loop.memory(diaryMemory);
         DiaryWriter writer = new DiaryWriter(
-                diary, llm, prompts.lazy("diary_save.md"), config.diaryPlagiarismThreshold());
+                mem.diary(), llm, prompts.lazy("diary_save.md"), config.diaryPlagiarismThreshold());
         pending = new ru.rainedev.raine.memory.PendingConversations(config.diaryDir().resolveSibling("pending"));
         // разговор не выбрасываем, а переносим в долгую память
         rememberConversation = why -> {
@@ -369,17 +391,17 @@ public final class RaineApp implements AutoCloseable {
             }
             log.info("{} — переношу разговор в дневник", why);
             // заметки о себе дожили до переноса: записываются вместе с дневником
-            var taken = traitSignals.drain();
+            var taken = mem.traitSignals().drain();
             try {
                 // сначала средняя память: ей нужен ещё не урезанный разговор
-                workingMemory.update(prompts.system(""), loop.context());
+                mem.workingMemory().update(prompts.system(""), loop.context());
                 var saved = writer.saveStrict(prompts.system(""), loop.context(), taken, loop.contextOrigin());
                 if (saved.isEmpty() && !taken.isEmpty()) {
-                    traitSignals.requeue(taken);
+                    mem.traitSignals().requeue(taken);
                 }
             } catch (RuntimeException e) {
                 if (!taken.isEmpty()) {
-                    traitSignals.requeue(taken);
+                    mem.traitSignals().requeue(taken);
                 }
                 // чаще всего это оборванная сеть на остановке: пересказ делает
                 // модель, а её нет. Разговор откладывается сырым и разбирается
@@ -389,7 +411,7 @@ public final class RaineApp implements AutoCloseable {
             }
             loop.clearContext();
             diaryMemory.forget();
-            diary.reload();
+            mem.diary().reload();
         };
         loop.onContextOverflow(() -> rememberConversation.accept("Контекст переполнен"));
         // и при остановке: историю мутирует поток цикла, и сохранять её должен
@@ -398,7 +420,7 @@ public final class RaineApp implements AutoCloseable {
         // контекст выброшен — снимки чатов начинают печатать историю заново,
         // иначе новые уведомления приходят в пустой разговор без старых сообщений
         loop.onContextCleared(() -> {
-            screen.forgetShown();
+            media.screen().forgetShown();
             // наводки владельца живут ровно сколько разговор: с новым контекстом
             // старые ссылки права писать первой больше не дают
             tools.leads().clear();
@@ -420,7 +442,11 @@ public final class RaineApp implements AutoCloseable {
 
         rest = new Rest(random);
         loop.rest(rest);
+        return new LoopMemory(diaryMemory, writer);
+    }
 
+    private void configureLiveAndNight(Prompts prompts, LlmClient llm, OwnerReports reports,
+                                       MediaAndTools media, MemoryBundle mem, LoopMemory loopMem) {
         var lastChannelPostCooldown = new java.util.concurrent.atomic.AtomicInteger(
                 config.channelPostCooldownSeconds());
         // всё, что можно поменять, не перезапуская бота
@@ -440,15 +466,15 @@ public final class RaineApp implements AutoCloseable {
                     rest.dayNaps(fresh.behaviour().dayNaps());
                     lockdown.mode(circle);
                     lockdown.allowChannels(fresh.lockdownAllowChannels());
-                    antiRepeat.limits(fresh.repeat());
-                    diaryMemory.limits(fresh.diaryInjectionMaxLength(), fresh.diaryMinRelatedness());
-                    recall.limits(fresh.diaryMinRelatedness());
+                    media.antiRepeat().limits(fresh.repeat());
+                    loopMem.diaryMemory().limits(fresh.diaryInjectionMaxLength(), fresh.diaryMinRelatedness());
+                    mem.recall().limits(fresh.diaryMinRelatedness());
                     ru.rainedev.raine.llm.Transcript.enabled(fresh.llmTranscript());
                     // тумблеры снимаются на ходу: инструмент появляется в наборе
                     // или исчезает из него, вместо просьбы «не пользуйся»
-                    switchTool(always, fresh.characterGrowthEnabled(), "record_trait_signal",
+                    switchTool(mem.always(), fresh.characterGrowthEnabled(), "record_trait_signal",
                             tools::recordTraitSignal, "Рост личности");
-                    switchTool(always, fresh.trustLedgerEnabled(), "note_trust", trust::tool,
+                    switchTool(mem.always(), fresh.trustLedgerEnabled(), "note_trust", mem.trust()::tool,
                             "Счёт доверия");
                 });
 
@@ -467,7 +493,7 @@ public final class RaineApp implements AutoCloseable {
             // сон по-человечески: живой разговор откладывает ночь, а отбой и подъём
             // отмечаются парой слов тем, кто особенно близок
             goodnights = new ru.rainedev.raine.core.Goodnights(
-                    trust, config.ownerId(), config.character().papikName(), random);
+                    mem.trust(), config.ownerId(), config.character().papikName(), random);
             rest.aliveTalk(loop::talkAlive);
             rest.leavingForNight(reports::goodnightsAtBedtime);
             rest.seenMorning(reports::goodnightsAtMorning);
@@ -478,7 +504,7 @@ public final class RaineApp implements AutoCloseable {
             if (fresh.sleepConsolidation()) {
                 var limits = fresh.consolidation();
                 var bounded = new ru.rainedev.raine.memory.SleepConsolidation(
-                        diary, llm, prompts.lazy("sleep_consolidator.md"),
+                        mem.diary(), llm, prompts.lazy("sleep_consolidator.md"),
                         config.diaryDir().resolve("archive"), fresh.diaryConsolidationBudget(), random,
                         limits.maxRequests(), limits.maxTokens());
                 bounded.run(duration.compareTo(java.time.Duration.ofMinutes(limits.minutes())) < 0
@@ -503,13 +529,16 @@ public final class RaineApp implements AutoCloseable {
                 ? "до %d стикеров за ночь".formatted(config.stickerWarmup().limit())
                 : "выключен");
         log.info("Счёт доверия: {}", config.trustLedgerEnabled() ? "ведётся" : "не ведётся");
+    }
 
+    private void startImpulsesAndWorkers(Prompts prompts, LlmClient llm,
+                                         MediaAndTools media, MemoryBundle mem, LoopMemory loopMem) {
         // порыв адресован владельцу, поэтому его личка открывается на шаге 0:
         // отправка и реакция доступны сразу, как и молчание. Набор собирается
         // заново на каждый порыв — цикл раскрывает его инструментами чата, и
         // один общий набор на весь день закрыл бы автооткрытие после первого раза
         var createdSpontaneity = new Spontaneity(
-                loop, diary, this::ownerChatTools, config.ownerId(), random);
+                loop, mem.diary(), this::ownerChatTools, config.ownerId(), random);
         createdSpontaneity.asleepWhen(rest::isResting);
         spontaneity = createdSpontaneity;
         settings.onChange(fresh -> createdSpontaneity.chance(fresh.spontaneityChance()));
@@ -519,7 +548,7 @@ public final class RaineApp implements AutoCloseable {
         // с владельцем и не пишет в неё, поэтому контекст разговора остаётся целым
         var createdChannel = new ChannelImpulse(llm,
                 () -> prompts.system(around.asPromptSuffix()
-                        + workingMemory.asPromptSuffix(new ru.rainedev.raine.memory.Audience(
+                        + mem.workingMemory().asPromptSuffix(new ru.rainedev.raine.memory.Audience(
                                 ownChannel.chatId(), 0, false))),
                 random);
         createdChannel.channel(ownChannel.chatId());
@@ -539,11 +568,11 @@ public final class RaineApp implements AutoCloseable {
         // холостой порыв не должен ни тратить воспоминания, ни помечать снимки
         // чатов как показанные
         loop.idleImpulseSnapshot(() -> {
-            var injected = diaryMemory.markInjected();
-            var shown = screen.markShown();
+            var injected = loopMem.diaryMemory().markInjected();
+            var shown = media.screen().markShown();
             return () -> {
-                diaryMemory.restoreInjected(injected);
-                screen.restoreShown(shown);
+                loopMem.diaryMemory().restoreInjected(injected);
+                media.screen().restoreShown(shown);
             };
         });
 
@@ -554,7 +583,7 @@ public final class RaineApp implements AutoCloseable {
 
         brain = Thread.ofVirtual().name("rin-brain").start(loop::run);
         Thread.ofVirtual().name("rin-catchup").start(router::catchUpOnUnread);
-        Thread.ofVirtual().name("rin-pending").start(() -> rememberPending(pending, writer, prompts.system("")));
+        Thread.ofVirtual().name("rin-pending").start(() -> rememberPending(pending, loopMem.writer(), prompts.system("")));
         // избранное прогревается в фоне: без этого первый стикер в разговоре
         // стоит ей трёх обращений к модели, а после рестарта — отказа реестра
         if (config.behaviour().stickers()) {
