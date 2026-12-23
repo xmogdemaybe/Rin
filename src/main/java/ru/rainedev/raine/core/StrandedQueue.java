@@ -77,8 +77,9 @@ final class StrandedQueue<T> {
         }
     }
 
-    void discardMatching(String substring) {
+    void discardMatching(String substring, Runnable discardQueued) {
         synchronized (strandedLock) {
+            discardQueued.run();
             stranded.removeIf(entry -> entry.notification().text().contains(substring));
             if (inFlightProbe != null && inFlightProbe.text().contains(substring)) {
                 inFlightProbeDiscarded = true;

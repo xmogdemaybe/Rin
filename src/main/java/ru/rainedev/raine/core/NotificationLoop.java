@@ -105,7 +105,7 @@ public final class NotificationLoop {
     /** Чем обернулся отказ: новая попытка, ожидание пока эндпоинт оживёт, или потеря. */
     private enum Loss { RETRY, PARKED, LOST }
 
-    private Rest rest;
+    private volatile Rest rest;
 
     /** Ход закончился — она отложила телефон. */
     private Runnable onIdle = () -> { };
@@ -207,8 +207,9 @@ public final class NotificationLoop {
      */
     public void stop() {
         stopping = true;
-        if (rest != null) {
-            rest.stop();   // если она спит до утра, будим: закрываемся
+        Rest currentRest = rest;
+        if (currentRest != null) {
+            currentRest.stop();   // если она спит до утра, будим: закрываемся
         }
         queue.addFirst(STOP);   // будим ожидание, если она стоит в тишине
     }
@@ -298,8 +299,8 @@ public final class NotificationLoop {
 
     /** Убирает устаревшие уведомления — например, когда чат уже открыт вручную. */
     public void discardMatching(String substring) {
-        queue.removeIf(notification -> notification.text().contains(substring));
-        stranded.discardMatching(substring);
+        stranded.discardMatching(substring,
+                () -> queue.removeIf(notification -> notification.text().contains(substring)));
     }
 
     /** Сколько уведомлений ждёт разбора. */
@@ -360,10 +361,11 @@ public final class NotificationLoop {
             Notification taken = null;
             StrandedQueue.Stranded<TurnExecutor.Turn> probing = null;
             try {
-                if (rest != null) {
+                Rest currentRest = rest;
+                if (currentRest != null) {
                     // отходит перед тем, как взяться за уведомление: накопившееся
                     // прочитается разом, как это и бывает у человека
-                    rest.maybeRest();
+                    currentRest.maybeRest();
                 }
                 // ждём не бесконечно: разговор затих — значит через минуту снова
                 // проверим, не пора ли спать. Иначе разбуженная среди ночи она

@@ -58,9 +58,10 @@ final class TurnExecutor {
     /** Чем закончился последний ход, в котором она что-то сделала. */
     private volatile String lastTalkAction = "";
 
+    private final Object contextLock = new Object();
     private final List<Message> context = new ArrayList<>();
     private long contextResetVersion;
-    private Turn active;
+    private volatile Turn active;
 
     /** Вызывается при завершении GREETING-хода, в котором реплика реально доставлена. */
     private volatile Consumer<Notification> onGreetingDelivered = n -> { };
@@ -261,7 +262,11 @@ final class TurnExecutor {
 
     void resumeIfValid(Turn turn) {
         // Чужие отложенные ходы дописывают контекст, но не сбрасывают его.
-        if (turn != null && turn.contextResetVersion == contextResetVersion && !context.isEmpty()) {
+        boolean valid;
+        synchronized (contextLock) {
+            valid = turn != null && turn.contextResetVersion == contextResetVersion && !context.isEmpty();
+        }
+        if (valid) {
             active = turn;
         }
     }
@@ -281,7 +286,9 @@ final class TurnExecutor {
     }
 
     List<Message> context() {
-        return List.copyOf(context);
+        synchronized (contextLock) {
+            return List.copyOf(context);
+        }
     }
 
     String lastTalkStatus() {
@@ -318,9 +325,11 @@ final class TurnExecutor {
     }
 
     void clearContext() {
-        context.clear();
-        // разговор ушёл в дневник — следующему его метка достаться не должна
-        contextResetVersion++;
+        synchronized (contextLock) {
+            context.clear();
+            // разговор ушёл в дневник — следующему его метка достаться не должна
+            contextResetVersion++;
+        }
         contextOrigin.set(Origin.GENERAL);
         // сообщений прошлых снимков в контексте больше нет, а метка «это уже
         // читали» осталась бы — следующие снимки вышли бы пустыми
@@ -360,7 +369,7 @@ final class TurnExecutor {
             // дописка про человека стоит рядом с промптом, а не в контексте: в
             // пересказ для дневника она попасть не должна
             ChatResponse response = llm.chat(systemPrompt.get() + aboutPerson.apply(notification.personId()),
-                    context, tools.asJson(), toolChoice);
+                    context(), tools.asJson(), toolChoice);
             turn.prepared = false;
             turn.step = step + 1;
             turn.tokens += response.totalTokens();
@@ -408,9 +417,11 @@ final class TurnExecutor {
                 continue;
             }
 
-            context.add(response.firstMessage().orElseThrow());
-            for (Message result : stepResult.results()) {
-                ContextHygiene.appendContext(context, result);
+            synchronized (contextLock) {
+                context.add(response.firstMessage().orElseThrow());
+                for (Message result : stepResult.results()) {
+                    ContextHygiene.appendContext(context, result);
+                }
             }
 
             if (stepResult.replyDelivered()) {
@@ -428,7 +439,9 @@ final class TurnExecutor {
             }
 
             if (!tools.isEmpty()) {
-                ContextHygiene.appendToLast(context, ContextHygiene.NEXT_ACTION_PREFIX + String.join(", ", tools.names()));
+                synchronized (contextLock) {
+                    ContextHygiene.appendToLast(context, ContextHygiene.NEXT_ACTION_PREFIX + String.join(", ", tools.names()));
+                }
             }
         }
 
@@ -440,11 +453,19 @@ final class TurnExecutor {
 
     private Turn beginTurn(Notification notification, boolean resuming) {
         if (!resuming) {
-            active = new Turn(notification, contextResetVersion);
+            long resetVersion;
+            List<Message> snapshotBefore = null;
+            synchronized (contextLock) {
+                resetVersion = contextResetVersion;
+                if (notification.trigger() == Notification.Trigger.IMPULSE) {
+                    snapshotBefore = List.copyOf(context);
+                }
+            }
+            active = new Turn(notification, resetVersion);
             if (notification.trigger() == Notification.Trigger.IMPULSE) {
                 // молчание после порыва не должно оставить в истории ни его
                 // промпта, ни потраченных на него воспоминаний
-                active.contextBefore = List.copyOf(context);
+                active.contextBefore = snapshotBefore;
                 active.originBefore = contextOrigin.get();
                 active.undoOutside = outsideContext.get();
             }
@@ -470,7 +491,9 @@ final class TurnExecutor {
             String suffix = surroundings.get();
             String around = suffix == null || suffix.isBlank() ? "" : "\n" + suffix.strip();
             Message screen = Message.user(text + "\nCurrent time: " + Instant.now() + " UTC" + around);
-            ContextHygiene.appendContext(context, screen);
+            synchronized (contextLock) {
+                ContextHygiene.appendContext(context, screen);
+            }
             // метка снимается здесь, а не когда уведомление создано: событие из
             // очереди иначе приписало бы свой чат чужому разговору, который ещё
             // не сохранён, а новый контекст остался бы без метки вовсе
@@ -507,7 +530,7 @@ final class TurnExecutor {
             return initial;
         }
         ChatResponse retried = llm.chat(systemPrompt.get() + aboutPerson.apply(notification.personId()),
-                context, tools.asJson(), toolChoice);
+                context(), tools.asJson(), toolChoice);
         turn.tokens += retried.totalTokens();
         log.warn("Повтор: finish_reason={}, вызовов {}, токенов {}, за ход всего {}",
                 retried.finishReason(), retried.toolCalls().size(), retried.totalTokens(), turn.tokens);
@@ -541,12 +564,14 @@ final class TurnExecutor {
         // 23:57:55 — «intention: поставить реакцию на последние сообщения»,
         // а шаг 1 под required ответил wait. В пересказ дневника этот блок
         // не уезжает: её заметки о намерениях снимает withoutMentalNotes.
-        if (!response.text().isBlank()) {
-            context.add(response.firstMessage().orElseThrow());
+        synchronized (contextLock) {
+            if (!response.text().isBlank()) {
+                context.add(response.firstMessage().orElseThrow());
+            }
+            // ответ текстом действием не является — напоминаем, и до конца
+            // хода текст запрещён: каждый следующий шаг обязан содержать вызов
+            ContextHygiene.appendContext(context, Message.user(ContextHygiene.BE_TOOL_CENTRIC));
         }
-        // ответ текстом действием не является — напоминаем, и до конца
-        // хода текст запрещён: каждый следующий шаг обязан содержать вызов
-        ContextHygiene.appendContext(context, Message.user(ContextHygiene.BE_TOOL_CENTRIC));
         turn.forceToolCall = true;
         return false;
     }
@@ -555,9 +580,11 @@ final class TurnExecutor {
                                          List<ToolCall> calls, Toolbox.PartialFailure failure, int step) {
         // Earlier actions are real: retain the complete tool protocol and do not replay them.
         ContextHygiene.removeSpentOpen(notification, calls, failure.results());
-        context.add(response.firstMessage().orElseThrow());
-        for (Message result : failure.results()) {
-            ContextHygiene.appendContext(context, result);
+        synchronized (contextLock) {
+            context.add(response.firstMessage().orElseThrow());
+            for (Message result : failure.results()) {
+                ContextHygiene.appendContext(context, result);
+            }
         }
         if (!failure.visibleAction().isEmpty()) {
             turn.lastAction = failure.visibleAction();
@@ -582,7 +609,9 @@ final class TurnExecutor {
             finishTurn(turn, step + 1, true);
             return true;
         }
-        ContextHygiene.appendToLast(context, ContextHygiene.PARTIAL_NOTE_PREFIX + failure.getMessage());
+        synchronized (contextLock) {
+            ContextHygiene.appendToLast(context, ContextHygiene.PARTIAL_NOTE_PREFIX + failure.getMessage());
+        }
         return false;
     }
 
@@ -597,7 +626,9 @@ final class TurnExecutor {
         }
         // откат: сообщение модели в контекст не попадает, вместо него — подсказка
         log.info("Ответ низкого качества, пробуем иначе: {}", failure.getMessage());
-        ContextHygiene.appendContext(context, Message.user(failure.getMessage()));
+        synchronized (contextLock) {
+            ContextHygiene.appendContext(context, Message.user(failure.getMessage()));
+        }
         if (response.totalTokens() >= contextTokenLimit) {
             log.warn("Контекст переполнен, а подходящий ответ не найден — сбрасываем");
             finishTurn(turn, step + 1, true);
@@ -642,10 +673,16 @@ final class TurnExecutor {
      */
     private void rollbackIdleImpulse(Turn turn) {
         List<Message> was = turn.contextBefore;
-        if (context.size() >= was.size() && context.subList(0, was.size()).equals(was)) {
-            context.clear();
-            context.addAll(was);
-            contextOrigin.set(turn.originBefore);
+        boolean rolledBack;
+        synchronized (contextLock) {
+            rolledBack = context.size() >= was.size() && context.subList(0, was.size()).equals(was);
+            if (rolledBack) {
+                context.clear();
+                context.addAll(was);
+                contextOrigin.set(turn.originBefore);
+            }
+        }
+        if (rolledBack) {
             log.info("Холостой порыв убран из истории, шагов {}", turn.step);
         } else {
             // контекст за это время пересобрали (например, вынесли в дневник):
@@ -738,20 +775,30 @@ final class TurnExecutor {
      * @return чем оборачивать откат, если вклеено было что-то, иначе {@code null}
      */
     private RecallSnapshot recallIntoContext() {
-        int at = ContextHygiene.recallTarget(context);
-        if (at < 0) {
-            return null;
+        int at;
+        List<Message> snapshot;
+        synchronized (contextLock) {
+            at = ContextHygiene.recallTarget(context);
+            if (at < 0) {
+                return null;
+            }
+            snapshot = List.copyOf(context);
         }
         // список вспомненного снимается до вызова: память добавляет в него свои
         // отметки, и вернуть потом будет уже не к чему
         Set<Long> before = memory.markInjected();
-        String recalled = memory.recall(context, audience);
+        String recalled = memory.recall(snapshot, audience);
         if (recalled.isEmpty()) {
             return null;
         }
-        Message last = context.get(at);
-        context.set(at, last.withContent(recalled + last.content()));
-        return new RecallSnapshot(at, last, before);
+        synchronized (contextLock) {
+            if (at >= context.size()) {
+                return null;
+            }
+            Message last = context.get(at);
+            context.set(at, last.withContent(recalled + last.content()));
+            return new RecallSnapshot(at, last, before);
+        }
     }
 
     /**
@@ -779,7 +826,11 @@ final class TurnExecutor {
         if (was == null) {
             return;
         }
-        context.set(was.index(), was.original());
+        synchronized (contextLock) {
+            if (was.index() < context.size()) {
+                context.set(was.index(), was.original());
+            }
+        }
         memory.restoreInjected(was.injectedBefore());
         turn.recallSnapshot = null;
         log.info("Вклейку памяти снято: страниц дневника в истории не осталось");
