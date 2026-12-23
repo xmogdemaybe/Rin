@@ -526,6 +526,10 @@ public final class OpenAiCompatibleClient implements LlmClient {
         }
     }
 
+    private record Recovery(boolean fallback, boolean retryPrimary, int attempt) {}
+
+    private record HttpRetry(LlmFailure failure, int rateLimited, Duration delay) {}
+
     private Response post(Purpose purpose, String path, ObjectNode body, Duration timeout, List<Message> messages) {
         LlmFailure unavailable = blockedFor(purpose);
         if (unavailable != null) throw unavailable;
@@ -536,19 +540,7 @@ public final class OpenAiCompatibleClient implements LlmClient {
         RuntimeException lastFailure = null;
         int rateLimited = 0;
         for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-            if (conversation) {
-                if (!toolChoice.isEmpty() && !(fallback ? fallbackToolChoiceUnsupported : toolChoiceUnsupported)) {
-                    body.put("tool_choice", toolChoice);
-                } else {
-                    body.remove("tool_choice");
-                }
-                applyThoughtSignatures(body, messages, fallback);
-            }
-            if (fallback) {
-                // резервный канал может быть совсем другим провайдером: чужие
-                // правила роутинга ему не указ
-                body.remove("provider");
-            }
+            prepareRequestBody(body, messages, toolChoice, fallback);
             HttpRequest request = request(purpose, path, body, timeout, fallback);
             try {
                 HttpResponse<String> response = sender.send(request);
@@ -565,88 +557,30 @@ public final class OpenAiCompatibleClient implements LlmClient {
                     // для контроля TPM: в теле видно, какой именно лимит выбран
                     log.warn("Эндпоинт ответил 429: {}", maskedBody(response.body()));
                 }
-                if (conversation && !fallback && !config.fallbackModel().isBlank()
-                        && quotaFailure(status, response.body())) {
-                    fallback = true;
-                    retryPrimary = status == 429;
-                    body.put("model", config.fallbackModel());
-                    attempt = 0;
-                    log.warn("Квота основной модели исчерпана — пробую резерв в текущем вызове");
-                    continue;
-                }
-                if (conversation && !fallback && !config.fallbackModel().isBlank()
-                        && hasDifferentFallbackEndpoint() && status >= 500
-                        && attempt >= PRIMARY_FAILOVER_ATTEMPTS) {
-                    fallback = true;
-                    retryPrimary = true;
-                    body.put("model", config.fallbackModel());
-                    attempt = 0;
-                    log.warn("Основной эндпоинт отвечает {} — пробую резервный эндпоинт в текущем вызове",
-                            status);
-                    continue;
-                }
-                if (conversation && status == 400 && !(fallback ? fallbackUsesSignatures : primaryUsesSignatures)
-                        && messages.stream().anyMatch(message -> !message.toolCallsOrEmpty().isEmpty())
-                        && missingSignature(response.body())) {
-                    if (fallback) fallbackUsesSignatures = true;
-                    else primaryUsesSignatures = true;
-                    attempt--;
-                    log.warn("Эндпоинт потребовал thought_signature — повторяю с маркером импортированной истории");
-                    continue;
-                }
-                if (conversation && status == 400 && TOOL_CHOICE_REQUIRED.equals(body.path("tool_choice").asText())) {
-                    if (fallback) fallbackToolChoiceUnsupported = true;
-                    else toolChoiceUnsupported = true;
-                    attempt--;
-                    log.warn("Шлюз отверг принудительный вызов инструментов — повторяю без tool_choice");
-                    continue;
-                }
-                String note = ErrorNote.of(maskedKeys(response.body()));
-                LlmFailure failure = new LlmFailure(status,
-                        "Ошибка эндпоинта (%d): %s".formatted(status, note),
-                        purpose == Purpose.CHAT && !fallback
-                                && (conversation || config.fallbackModel().isBlank())
-                                && (status == 401 || status == 402 || status == 403));
-                if (!failure.retryable()) {
-                    if (fallback && retryPrimary) {
-                        throw new LlmFailure(status, failure.getMessage(), false, true);
+                if (conversation) {
+                    Recovery recovery = tryConversationRecovery(
+                            status, response.body(), body, messages, fallback, retryPrimary, attempt);
+                    if (recovery != null) {
+                        fallback = recovery.fallback();
+                        retryPrimary = recovery.retryPrimary();
+                        attempt = recovery.attempt();
+                        continue;
                     }
-                    if (failure.requiresOperator()
-                            || (purpose != Purpose.CHAT && (status == 401 || status == 402 || status == 403))) {
-                        block(purpose, failure);
-                    }
-                    throw failure;
                 }
-                lastFailure = failure;
-                if (status == 429 && rateLimited >= 1) {
-                    // второй повтор только продлил бы бан: лимит считается по минутам
-                    throw failure;
-                }
-                if (attempt < MAX_ATTEMPTS) {
-                    Duration delay;
-                    if (status == 429) {
-                        rateLimited++;
-                        delay = rateLimitDelay(response, attempt);
-                    } else {
-                        delay = retryDelay(response.headers().firstValue("Retry-After").orElse(""), attempt);
-                    }
-                    log.warn("Эндпоинт {}, повтор через {} с", status, delay.toSeconds());
-                    pause.accept(delay);
+                HttpRetry retry = handleHttpFailure(
+                        purpose, conversation, fallback, retryPrimary, status, response, attempt, rateLimited);
+                lastFailure = retry.failure();
+                rateLimited = retry.rateLimited();
+                if (retry.delay() != null) {
+                    pause.accept(retry.delay());
                     continue;
                 }
             } catch (IOException e) {
                 lastFailure = new UncheckedIOException("Сеть недоступна", e);
-                if (conversation && !fallback && !config.fallbackModel().isBlank()
-                        && hasDifferentFallbackEndpoint() && isTransportFallbackEligible(e)
-                        && attempt >= PRIMARY_FAILOVER_ATTEMPTS) {
+                if (tryTransportFailover(e, conversation, fallback, attempt, body)) {
                     fallback = true;
                     retryPrimary = true;
-                    body.put("model", config.fallbackModel());
                     attempt = 0;
-                    String detail = e.getClass().getSimpleName()
-                            + (e.getMessage() == null ? "" : ": " + e.getMessage());
-                    log.warn("Сетевой сбой основного эндпоинта ({}) — пробую резервный эндпоинт в текущем вызове",
-                            ErrorNote.of(maskedKeys(detail)));
                     continue;
                 }
             } catch (InterruptedException e) {
@@ -660,6 +594,106 @@ public final class OpenAiCompatibleClient implements LlmClient {
             }
         }
         throw lastFailure;
+    }
+
+    private void prepareRequestBody(ObjectNode body, List<Message> messages, String toolChoice, boolean fallback) {
+        if (messages != null) {
+            if (!toolChoice.isEmpty() && !(fallback ? fallbackToolChoiceUnsupported : toolChoiceUnsupported)) {
+                body.put("tool_choice", toolChoice);
+            } else {
+                body.remove("tool_choice");
+            }
+            applyThoughtSignatures(body, messages, fallback);
+        }
+        if (fallback) {
+            // резервный канал может быть совсем другим провайдером: чужие
+            // правила роутинга ему не указ
+            body.remove("provider");
+        }
+    }
+
+    private Recovery tryConversationRecovery(int status, String responseBody, ObjectNode body,
+                                             List<Message> messages, boolean fallback,
+                                             boolean retryPrimary, int attempt) {
+        if (!fallback && !config.fallbackModel().isBlank() && quotaFailure(status, responseBody)) {
+            body.put("model", config.fallbackModel());
+            log.warn("Квота основной модели исчерпана — пробую резерв в текущем вызове");
+            return new Recovery(true, status == 429, 0);
+        }
+        if (!fallback && !config.fallbackModel().isBlank()
+                && hasDifferentFallbackEndpoint() && status >= 500
+                && attempt >= PRIMARY_FAILOVER_ATTEMPTS) {
+            body.put("model", config.fallbackModel());
+            log.warn("Основной эндпоинт отвечает {} — пробую резервный эндпоинт в текущем вызове", status);
+            return new Recovery(true, true, 0);
+        }
+        if (status == 400 && !(fallback ? fallbackUsesSignatures : primaryUsesSignatures)
+                && messages.stream().anyMatch(message -> !message.toolCallsOrEmpty().isEmpty())
+                && missingSignature(responseBody)) {
+            if (fallback) fallbackUsesSignatures = true;
+            else primaryUsesSignatures = true;
+            log.warn("Эндпоинт потребовал thought_signature — повторяю с маркером импортированной истории");
+            return new Recovery(fallback, retryPrimary, attempt - 1);
+        }
+        if (status == 400 && TOOL_CHOICE_REQUIRED.equals(body.path("tool_choice").asText())) {
+            if (fallback) fallbackToolChoiceUnsupported = true;
+            else toolChoiceUnsupported = true;
+            log.warn("Шлюз отверг принудительный вызов инструментов — повторяю без tool_choice");
+            return new Recovery(fallback, retryPrimary, attempt - 1);
+        }
+        return null;
+    }
+
+    private HttpRetry handleHttpFailure(Purpose purpose, boolean conversation, boolean fallback, boolean retryPrimary,
+                                        int status, HttpResponse<String> response, int attempt, int rateLimited) {
+        String note = ErrorNote.of(maskedKeys(response.body()));
+        LlmFailure failure = new LlmFailure(status,
+                "Ошибка эндпоинта (%d): %s".formatted(status, note),
+                purpose == Purpose.CHAT && !fallback
+                        && (conversation || config.fallbackModel().isBlank())
+                        && (status == 401 || status == 402 || status == 403));
+        if (!failure.retryable()) {
+            if (fallback && retryPrimary) {
+                throw new LlmFailure(status, failure.getMessage(), false, true);
+            }
+            if (failure.requiresOperator()
+                    || (purpose != Purpose.CHAT && (status == 401 || status == 402 || status == 403))) {
+                block(purpose, failure);
+            }
+            throw failure;
+        }
+        if (status == 429 && rateLimited >= 1) {
+            // второй повтор только продлил бы бан: лимит считается по минутам
+            throw failure;
+        }
+        if (attempt < MAX_ATTEMPTS) {
+            int updatedRateLimited = rateLimited;
+            Duration delay;
+            if (status == 429) {
+                updatedRateLimited++;
+                delay = rateLimitDelay(response, attempt);
+            } else {
+                delay = retryDelay(response.headers().firstValue("Retry-After").orElse(""), attempt);
+            }
+            log.warn("Эндпоинт {}, повтор через {} с", status, delay.toSeconds());
+            return new HttpRetry(failure, updatedRateLimited, delay);
+        }
+        return new HttpRetry(failure, rateLimited, null);
+    }
+
+    private boolean tryTransportFailover(IOException error, boolean conversation, boolean fallback,
+                                         int attempt, ObjectNode body) {
+        if (conversation && !fallback && !config.fallbackModel().isBlank()
+                && hasDifferentFallbackEndpoint() && isTransportFallbackEligible(error)
+                && attempt >= PRIMARY_FAILOVER_ATTEMPTS) {
+            body.put("model", config.fallbackModel());
+            String detail = error.getClass().getSimpleName()
+                    + (error.getMessage() == null ? "" : ": " + error.getMessage());
+            log.warn("Сетевой сбой основного эндпоинта ({}) — пробую резервный эндпоинт в текущем вызове",
+                    ErrorNote.of(maskedKeys(detail)));
+            return true;
+        }
+        return false;
     }
 
     private HttpRequest request(Purpose purpose, String path, ObjectNode body, Duration timeout, boolean fallback) {
