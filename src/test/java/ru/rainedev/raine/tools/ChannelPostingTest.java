@@ -554,7 +554,7 @@ class ChannelPostingTest {
     }
 
     private String sanitizedFailure(Tool post) {
-        Logger logger = (Logger) LoggerFactory.getLogger(TelegramTools.class);
+        Logger logger = (Logger) LoggerFactory.getLogger(ChannelTools.class);
         ListAppender<ILoggingEvent> logs = new ListAppender<>();
         logs.start();
         logger.addAppender(logs);
