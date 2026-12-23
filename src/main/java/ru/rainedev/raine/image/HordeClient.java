@@ -66,6 +66,10 @@ public final class HordeClient {
     private final ObjectMapper mapper = new ObjectMapper();
     private final HttpClient http = HttpClient.newBuilder()
             .connectTimeout(Duration.ofSeconds(30))
+            .build();
+    // Отдельный клиент без apikey для раздачи картинок, где допустимы редиректы CDN.
+    private final HttpClient downloadHttp = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(30))
             .followRedirects(HttpClient.Redirect.NORMAL)
             .build();
 
@@ -225,7 +229,7 @@ public final class HordeClient {
 
     private byte[] downloadOnce(String url) {
         try {
-            HttpResponse<byte[]> response = http.send(
+            HttpResponse<byte[]> response = downloadHttp.send(
                     HttpRequest.newBuilder(URI.create(url))
                             .header("Client-Agent", CLIENT_AGENT)
                             .timeout(DOWNLOAD_TIMEOUT).GET().build(),
@@ -278,7 +282,7 @@ public final class HordeClient {
             if (status / 100 != 2) {
                 String message = "Очередь отказала (%d): %s"
                         .formatted(status, ErrorNote.of(response.body()));
-                if (isPermanentClientError(status)) {
+                if (isPermanentError(status)) {
                     throw new PermanentHordeFailure(message);
                 }
                 throw new IllegalStateException(message);
@@ -305,11 +309,11 @@ public final class HordeClient {
         pause.accept(howLong);
     }
 
-    private static boolean isPermanentClientError(int status) {
-        return status >= 400 && status < 500 && status != 408 && status != 429;
+    private static boolean isPermanentError(int status) {
+        return status >= 300 && status < 500 && status != 408 && status != 429;
     }
 
-    /** Постоянный отказ сервиса (4xx кроме 408/429), который бессмысленно повторять. */
+    /** Постоянный отказ сервиса или редирект (3xx/4xx кроме 408/429), который бессмысленно повторять. */
     private static final class PermanentHordeFailure extends IllegalStateException {
         PermanentHordeFailure(String message) {
             super(message);
