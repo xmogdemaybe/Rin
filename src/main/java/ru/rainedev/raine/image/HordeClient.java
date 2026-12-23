@@ -10,6 +10,7 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.List;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import ru.rainedev.raine.core.ErrorNote;
@@ -63,21 +64,33 @@ public final class HordeClient {
     private static final int REPORT_EVERY_POLLS = 15;
 
     private final ObjectMapper mapper = new ObjectMapper();
-    private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(30)).build();
+    private final HttpClient http = HttpClient.newBuilder()
+            .connectTimeout(Duration.ofSeconds(30))
+            .followRedirects(HttpClient.Redirect.NORMAL)
+            .build();
 
     private final String baseUrl;
     private final String apiKey;
     private final List<String> models;
+    private final Duration pollInterval;
+    private final Consumer<Duration> pause;
 
     public HordeClient(String baseUrl, String apiKey, List<String> models) {
         this(baseUrl, apiKey, models, Duration.ofMinutes(60));
     }
 
     public HordeClient(String baseUrl, String apiKey, List<String> models, Duration timeout) {
+        this(baseUrl, apiKey, models, timeout, POLL_INTERVAL, HordeClient::defaultPause);
+    }
+
+    HordeClient(String baseUrl, String apiKey, List<String> models, Duration timeout,
+                Duration pollInterval, Consumer<Duration> pause) {
         this.baseUrl = baseUrl.endsWith("/") ? baseUrl : baseUrl + "/";
         this.apiKey = apiKey;
         this.models = models;
         this.timeout = timeout;
+        this.pollInterval = pollInterval;
+        this.pause = pause;
     }
 
     public boolean isAvailable() {
@@ -130,11 +143,20 @@ public final class HordeClient {
         long deadline = System.currentTimeMillis() + timeout.toMillis();
         int polls = 0;
         while (System.currentTimeMillis() < deadline) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IllegalStateException("Ожидание прервано");
+            }
             sleep();
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IllegalStateException("Ожидание прервано");
+            }
             JsonNode check;
             try {
                 check = get("generate/check/" + id);
             } catch (RuntimeException e) {
+                if (Thread.currentThread().isInterrupted() || e instanceof PermanentHordeFailure) {
+                    throw e;
+                }
                 // один сорвавшийся опрос — не повод бросать работу: картинка
                 // уже оплачена кудосами и, возможно, вот-вот будет готова
                 log.warn("Опрос очереди не удался, пробую ещё: {}", e.getMessage());
@@ -155,6 +177,9 @@ public final class HordeClient {
                 log.info("Стою в очереди: место {}, ждать примерно {} c",
                         check.path("queue_position").asInt(), check.path("wait_time").asInt());
             }
+        }
+        if (Thread.currentThread().isInterrupted()) {
+            throw new IllegalStateException("Ожидание прервано");
         }
         throw new IllegalStateException(
                 "Очередь не успела за отведённое время (" + timeout.toMinutes() + " мин)");
@@ -179,9 +204,15 @@ public final class HordeClient {
     private <T> T retrying(java.util.function.Supplier<T> action) {
         RuntimeException last = null;
         for (int attempt = 1; attempt <= ATTEMPTS; attempt++) {
+            if (Thread.currentThread().isInterrupted()) {
+                throw new IllegalStateException("Ожидание прервано");
+            }
             try {
                 return action.get();
             } catch (RuntimeException e) {
+                if (Thread.currentThread().isInterrupted() || e instanceof PermanentHordeFailure) {
+                    throw e;
+                }
                 last = e;
                 log.warn("Попытка {} из {} не удалась: {}", attempt, ATTEMPTS, e.getMessage());
                 if (attempt < ATTEMPTS) {
@@ -243,6 +274,15 @@ public final class HordeClient {
                             .timeout(Duration.ofSeconds(30))
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString());
+            int status = response.statusCode();
+            if (status / 100 != 2) {
+                String message = "Очередь отказала (%d): %s"
+                        .formatted(status, ErrorNote.of(response.body()));
+                if (isPermanentClientError(status)) {
+                    throw new PermanentHordeFailure(message);
+                }
+                throw new IllegalStateException(message);
+            }
             return mapper.readTree(response.body());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -257,11 +297,26 @@ public final class HordeClient {
         return Math.max(MIN_DIMENSION, clamped / DIMENSION_STEP * DIMENSION_STEP);
     }
 
-    private static void sleep() {
-        sleep(POLL_INTERVAL);
+    private void sleep() {
+        sleep(pollInterval);
     }
 
-    private static void sleep(Duration howLong) {
+    private void sleep(Duration howLong) {
+        pause.accept(howLong);
+    }
+
+    private static boolean isPermanentClientError(int status) {
+        return status >= 400 && status < 500 && status != 408 && status != 429;
+    }
+
+    /** Постоянный отказ сервиса (4xx кроме 408/429), который бессмысленно повторять. */
+    private static final class PermanentHordeFailure extends IllegalStateException {
+        PermanentHordeFailure(String message) {
+            super(message);
+        }
+    }
+
+    private static void defaultPause(Duration howLong) {
         try {
             Thread.sleep(howLong);
         } catch (InterruptedException e) {
