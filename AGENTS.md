@@ -1,134 +1,98 @@
-# Правила для ИИ-кодера этого репозитория
+# AI Coding Agent Rules
 
-Проект: «Rin» — юзербот на Java 25 (Gradle, Kotlin DSL), продолжение
-форка Raine, который в свою очередь переписан из
-[Alex2772/kuni](https://github.com/Alex2772/kuni). Устройство и запуск —
-в [README.md](README.md) и `docs/`.
+## Project
 
-## Как работать
+`Rin` is a Java 25 (Gradle, Kotlin DSL) TDLib userbot continuing the Raine fork,
+itself rewritten from [Alex2772/kuni](https://github.com/Alex2772/kuni).
+Architecture and setup live in [README.md](README.md) and `docs/`.
 
-- После каждого изменения гнать полный набор тестов: `./gradlew test --no-daemon`.
-  Новый код идёт в паре с новыми тестами; коммит зелёного состояния.
-- Правки делаются маленькими и атомарными: один логический шаг — один коммит.
-  Описание коммитов и комментарии в коде — по-русски; никаких обрывков
-  чужих языков и случайных вставок.
-- Тесты правятся вместе с кодом только когда изменился сам предмет проверки.
-  Подгонять проверку под «зелёность» кода нельзя. Существующие тесты —
-  неприкосновенный контракт: ослаблять, удалять или переписывать падающий
-  старый тест без явной отмашки владельца запрещено. В новых тестах — никаких
-  реальных `Thread.sleep` и сети, только стабы.
-- Разведка ведётся строго в режиме чтения: на вопросы, оценку идей и разбор
-  логов отвечать, не меняя файлы и не создавая ветки, — пользовательские
-  вкладки браузера не закрывать и не трогать. Писать код — только по прямой
-  команде делать фичу.
+Language directive: instructions here are in English; **code comments, documentation,
+and commit messages MUST be in Russian**.
 
-## Мелкая гигиена правок
+## Commands
 
-- Файлы длиннее пары тысяч строк (`TelegramTools`, `NotificationLoop`,
-  `RaineApp`) не читать целиком: сначала `rg` по нужному символу, потом
-  кусок вокруг находки.
-- Диф держать минимальным: не переотступать соседний код и не задевать
-  строки рядом с правкой. Обёртка — ранний `return` или `if` вокруг, а
-  не перестройка ветки.
-- После любого слияния или ребейза считать его сломанным, пока не
-  проверено: искать `<<<<<<<`, `=======`, `>>>>>>>` по всему дереву, а не
-  только в `.java`.
-- Без оверинжиниринга: не плодить новые классы, файлы-реестры, хелперы на
-  один вызов и ключи конфига без прямого запроса. Если задача решается в
-  несколько строк на месте — решать на месте.
-- Без попутного рефакторинга: не трогать, не переименовывать и не «улучшать»
-  соседний код, импорты и методы, которые не относятся напрямую к задаче.
-- Без спама комментариями: не писать очевидные Javadoc и многострочные
-  пояснения к простым правкам. Комментарий допустим только в одну строку и
-  только там, где без него неочевидна ловушка.
-- Без глотания ошибок: никаких пустых `catch` и молчаливых возвратов
-  `null`/пустых коллекций при неожиданных сбоях — ошибка должна либо явно
-  логироваться, либо пробрасываться.
-- Без додумывания: если ТЗ звучит неоднозначно или есть развилка — сначала
-  коротко спросить, не писать код на догадках.
+- Targeted tests while iterating: `./gradlew test --tests '*ClassName*'`
+- Full check once before finishing or committing: `./gradlew check`
+- Distribution build (only on request): `./gradlew installDist`
 
-## Самопроверка и доказательность
+Do not pass `--no-daemon` locally (CI uses it). Do not run the full test suite
+after every small edit when a targeted run covers the change.
 
-- Никаких выводов по памяти или по имени метода: перед ответом в разведке и
-  перед правкой дочитывать цепочку вызовов до конечного действия (сеть, диск,
-  внешний API, блокировка), а не судить о поведении метода по его названию или
-  соседнему комментарию. При разборе поведения модели (отказы содержимого,
-  пустые шаги, чужие имена в выводе, необъяснимый рост токенов) и при проверке
-  правок, меняющих сборку контекста, сверять гипотезу по целому дампу запроса и
-  ответа — вместе со служебной частью и неизменённым хвостом истории, а не только
-  по дельте, и помня, что журналы режутся по суткам и вечер лежит в архивном
-  файле предыдущего дня. Правки вслепую не предлагать.
-- Инварианты разделяемого состояния: если правка добавляет, меняет или откладывает
-  удаление элементов в общей структуре (история разговора, очередь, кэш, список),
-  найти через `rg` всех читателей этой структуры и проверить два условия. Первое —
-  частичное удаление или вставка не ломают сами данные: парность элементов,
-  чередование, сохранность индексов и снимков, корректность курсора при обходе с
-  изменением длины. Второе — ни один другой читатель не получит мусор, если
-  прочитает состояние в окне между записью и отложенной очисткой (на переполнении,
-  ошибке или остановке). Оба условия проверять исполнением живого кода на реальных
-  формах данных, а не рассуждением на бумаге: сдвинутый на единицу индекс в таком
-  рассуждении не виден.
-- Перепроверка плана до написания кода: сверить задуманную правку со смежными
-  механизмами проекта — не блокируется ли рабочий поток синхронным ожиданием,
-  не обходятся ли существующие лимиты и бюджеты, согласовано ли хранение новых
-  данных с правилами кэширования и фоновой очистки.
-- Честный разбор мутаций и слепых зон: выжившая мутация в новом коде считается
-  дырой в покрытии, а не успехом. Либо усилить тест, либо прямо назвать в
-  отчёте участок, который невозможно проверить юнит-тестом без живого
-  окружения.
-- Контроль чистоты текста: перед коммитом и отправкой ответа проверять дифф,
-  комментарии и сообщение коммита на случайные иероглифы (`rg '\p{Han}'`) и
-  непереведённые вставки от модели.
+## Workflow & Hygiene
 
-## Git: шлюз разрешений
+- **Read-only recon:** on questions, idea reviews, or log analysis, do not edit
+  files or create branches. Write code only on an explicit command.
+- **Test contract:** pair new code with new tests; drive behavior changes
+  red → green. Never weaken, delete, or rewrite a failing existing test without
+  explicit owner approval. Update an existing test only when its contract changed.
+  No real `Thread.sleep` or network in unit tests; use stubs.
+- **Cohesion over line count:** aim for one cohesive subdomain per file. Treat
+  `.java` size limits (`warn > 800`, `fail > 1200` for `src/main/java` and
+  `src/test/java`) as tripwires, not quotas. Do not fragment cohesive 600–950-line
+  modules (e.g., `OpenAiCompatibleClient`, `StickerTools`), and do not add
+  single-call helpers, registry files, or unrequested config keys.
+- **Separate splits from fixes:** never mix bugfixes or optimizations into a
+  behavior-preserving split commit.
+- **Minimal diff:** keep formatting and neighboring code, imports, and methods
+  untouched; prefer early `return` or `if` wrappers over restructuring branches.
+  No drive-by refactoring.
+- **Comments & errors:** no obvious Javadoc or verbose explanations; allow only
+  one-line Russian comments for non-obvious traps. Never write empty `catch`
+  blocks or silently return `null`/empty collections on unexpected failures —
+  log explicitly or rethrow.
+- **Clarify ambiguity:** if a requirement is ambiguous or has a fork, ask briefly
+  before writing code.
 
-- Читать можно всё: `status`, `log`, `diff`, `show`, `blame` и `fetch`
-  выполняются без спроса — они не меняют ни дерево, ни удалённый репозиторий.
-- Мутирующее — `add`, `commit`, `merge`, `rebase`, `tag`, `push`, `stash`,
-  удаление веток, — только по явной отмашке владельца на этот конкретный шаг.
-  Разрешение на пуш не распространяется на следующий коммит; цепочку
-  «коммит + пуш» не делать, пока не просят оба.
-- Рабочая линия — приватный remote `rin`, ветка `main`. Публичный `fork` —
-  только по прямому приказу, только в `master` и только после проверки, что в
-  дельте нет значений из живого `config.properties`. `origin` и `upstream` —
-  источники апстрима, не место для наших правок.
-- Один логический шаг — один коммит. Изолированная ветка от `main` с вливанием
-  `--ff-only` и удалением после вливания нужна многошаговым задачам и
-  TDD-мутациям; мелкие точечные правки, тесты и документацию допустимо
-  коммитить напрямую в `main` по согласованию с владельцем. Правка поведения
-  начинается с падающего теста: красное → зелёное, иначе непонятно, что
-  именно закрепил.
-- Изменилось поведение — правка `docs/fork-features.md` едет в том же коммите,
-  а не «потом отдельно». Документация, отставшая от кода, считается сломанной.
-- Живая копия бота — не часть коммита: `config.properties`, живые `prompts/`
-  и `data/` живут вне git, а пересборка рабочей копии — отдельная
-  договорённость с владельцем, а не следствие пуша.
+## Triggered Self-Checks
 
-## Формат сообщения коммита
+- **Recon / bugs:** never guess behavior from method names or comments; trace the
+  call chain to the actual side effect (network, disk, external API, lock).
+- **LLM / context failures:** inspect the full request/response dump (system
+  prompt, unchanged history tail, and previous-day rotated logs), not just the
+  delta, before proposing fixes.
+- **Shared-state edits** (history, queues, caches, lists): grep all readers and
+  verify with live tests that (1) partial inserts/deletes preserve pairing, order,
+  indices, and cursors, and (2) readers never see corrupt state between write and
+  deferred cleanup (overflow, error, shutdown).
+- **New features:** verify the worker thread is never blocked by synchronous
+  waits, and respect existing budgets, caches, and `Retention` cleanup rules.
+- **Mutation / blind-spot analysis:** run only on explicit owner request or
+  during audits of critical nodes.
 
-- Префикс обязателен и отражает суть результата: `[+]` — новая возможность,
-  `[*]` — багфикс или смена поведения, `[-]` — что-то убрано, `[=]` —
-  документация, тесты и рутина без смены поведения.
-- Одна короткая человеческая строка: что стало видно или что перестало
-  ломаться. Без стеков вызовов, без перечисления файлов, без пересказа диффа.
-- Без `Co-Authored-By` и любых подписей ИИ.
-- «fix», «update», «правки по ревью» и строка длиннее одной фразы — не
-  сообщение коммита, а его отсутствие. Такие переписывать до отправки.
+## Git & Commits
 
-## Чего не трогать
+- **Read-only git** (`status`, `log`, `diff`, `show`, `blame`, `fetch`) is
+  allowed without asking.
+- **Mutating git** (`add`, `commit`, `merge`, `rebase`, `tag`, `push`, `stash`,
+  branch deletion) requires explicit owner approval for that specific step. Never
+  chain `commit + push` unless both are requested; `push` approval does not carry
+  over to future commits.
+- **Remotes:** private `rin/main` is the working line. Public `fork/master` is
+  pushed only on explicit order after verifying no live `config.properties` values
+  or secrets appear in the diff. `origin` and `upstream` are read-only sources.
+- **Clean history:** one logical step = one commit. Avoid merge commits
+  (`--ff-only` / `rebase`; `merge --squash` is allowed only for a messy branch of
+  a single feature, never to mix split and fix phases). Fold follow-up fixes to a
+  fresh feature via `amend` or `squash` before integrating.
+- **Docs in sync:** update `docs/fork-features.md` and `config.properties.example`
+  in the same commit as behavior changes — no separate `docs:` commits for features.
+  Rebuilding the live bot copy is a separate agreement with the owner.
+- **Commit message format (Russian):** required prefix `[+]` (feature), `[*]`
+  (fix/behavior change), `[-]` (removal), `[=]` (docs/tests/chores without
+  behavior change), followed by one short human sentence in Russian describing
+  what became visible or stopped breaking. No `Co-Authored-By` or AI signatures,
+  no `fix`/`update`/`правки по ревью`, no stack traces, no file lists.
 
-- Секреты (`api_id`, `api_hash`, ключи моделей, MTProto-прокси) не коммитить
-  и не показывать. Личное живёт вне git: `config.properties`, `data/`,
-  `session/`, `prompts/`, `cache/`, `logs/`.
-- Промпты править в `prompts-example/` — живые `prompts/` не коммитятся.
-- Java-пакет `ru.rainedev.raine` и системные свойства `raine.*` не
-  переименовывать: самая дорогая правка при нулевой видимой пользе.
-- Бюджеты уже встроены и соблюдаются новым кодом: сон, лимиты ночной
-  консолидации (`sleep_consolidation_max_requests/max_tokens`), антиповтор.
-  Шансы, задержки между попытками и паузы после отказа — константы в коде
-  по решению владельца, не заводить для них настройку без прямого запроса
-  владельца.
-- Не добавлять без явного запроса владельца: Docker, «официальный» Bot API
-  вместо TDLib-юзербота, отдельные файлы-профили чужих ИИ-инструментов.
-- Данные владельца (`data/`, `config.properties`) ни при каких правках
-  не удалять и не переписывать тестами.
+## Do Not Touch
+
+- Never commit or reveal secrets (`api_id`, `api_hash`, model keys, MTProto proxies)
+  or personal files: `config.properties`, `data/`, `session/`, `prompts/`,
+  `cache/`, `logs/`.
+- Edit prompt templates only in `prompts-example/`; live `prompts/` stays untracked.
+- Never rename the `ru.rainedev.raine` package or `raine.*` system properties.
+- Respect built-in budgets (`sleep_consolidation_max_requests`,
+  `sleep_consolidation_max_tokens`, anti-repeat). Keep chances, retry delays, and
+  failure pauses as hardcoded constants unless the owner explicitly requests config keys.
+- Do not add Docker, the official Bot API instead of TDLib, or profile files for
+  other AI tools without an explicit request.
+- Tests must never delete or overwrite owner files (`data/`, `config.properties`).
