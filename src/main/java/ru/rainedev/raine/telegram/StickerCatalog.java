@@ -2,10 +2,11 @@ package ru.rainedev.raine.telegram;
 
 import it.tdlight.jni.TdApi;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -18,17 +19,38 @@ final class StickerCatalog {
 
     record StoredSticker(int fileId, String remoteId, String emoji, int width, int height) {}
 
+    static final int MAX_STICKER_FILES = 4096;
+    static final int MAX_PACK_NAMES = 1024;
+
     private static final Logger log = LoggerFactory.getLogger(StickerCatalog.class);
 
     private final Requester requester;
 
-    private final Map<Long, StoredSticker> stickerFiles = new ConcurrentHashMap<>();
+    private final Map<Long, StoredSticker> stickerFiles;
 
     /** Номера паков, уже переведённые в короткие имена. */
-    private final Map<Long, String> packNames = new ConcurrentHashMap<>();
+    private final Map<Long, String> packNames;
 
     StickerCatalog(Requester requester) {
+        this(requester, MAX_STICKER_FILES, MAX_PACK_NAMES);
+    }
+
+    StickerCatalog(Requester requester, int maxStickers, int maxPacks) {
+        if (maxStickers <= 0 || maxPacks <= 0) {
+            throw new IllegalArgumentException("Лимиты кэша должны быть положительными");
+        }
         this.requester = requester;
+        this.stickerFiles = boundedLru(maxStickers);
+        this.packNames = boundedLru(maxPacks);
+    }
+
+    private static <K, V> Map<K, V> boundedLru(int maxEntries) {
+        return Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<K, V> eldest) {
+                return size() > maxEntries;
+            }
+        });
     }
 
     private <T extends TdApi.Object> T ask(TdApi.Function<T> request) {
