@@ -320,90 +320,13 @@ public record Config(
                 s.integer("diary_consolidation_length", 8000,
                         "сколько букв записей сводится за один заход пересмотра во сне; "
                                 + "больше — сильнее сжимается память, меньше — бережнее"),
-                new Vision(
-                        s.flag("vision_enabled", true, "видит ли она картинки и видео"),
-                        s.inherit("vision_base_url", s.require("llm_base_url", "адрес модели"),
-                                "адрес зрения; пусто — основной адрес"),
-                        s.inherit("vision_api_key", s.require("llm_api_key", "ключ модели"),
-                                "ключ зрения; пусто — основной ключ"),
-                        // глаза живут на том же адресе, что и разговор: та же
-                        // модель умеет и смотреть. Своё имя оставляют только тогда,
-                        // когда для картинок хотят другую модель — чужое имя адрес
-                        // не знает и отвечает сорок первым
-                        s.inherit("vision_model", s.require("llm_model", "название модели"),
-                                "модель зрения для важного; пусто — та же, что говорит"),
-                        s.inherit("vision_model_cheap", s.require("llm_model", "название модели"),
-                                "дешёвая модель зрения: стикеры, аватарки; пусто — та же, что говорит"),
-                        s.path("vision_cache_dir", "cache/images", "кэш описаний картинок"),
-                        s.integer("vision_recent_messages", 8,
-                                "у скольких последних сообщений разглядывать вложения"),
-                        s.flag("vision_video_in_channels", false,
-                                "разбирать ли ролики в каналах покадрово; обычно хватает заставки")),
-                new Voice(
-                        s.flag("voice_enabled", true, "может ли записывать голосовые"),
-                        s.inherit("voice_base_url", s.require("llm_base_url", "адрес модели"),
-                                "адрес синтеза речи"),
-                        s.inherit("voice_api_key", s.require("llm_api_key", "ключ модели"),
-                                "ключ синтеза речи"),
-                        s.get("voice_model", "google/gemini-3.1-flash-tts-preview", "модель синтеза речи"),
-                        s.get("voice_name", "Leda", "голос"),
-                        s.get("voice_language", "ru", "язык речи: без него синтез угадывает его по тексту"),
-                        s.fraction("voice_speed", 1.2, "скорость речи"),
-                        s.integer("voice_sample_rate", 24000, "частота дискретизации синтеза"),
-                        s.integer("voice_bitrate", 24000, "битрейт голосового сообщения"),
-                        s.path("voice_dir", "data/voice_messages", "куда складывать записанные голосовые")),
-                new Hearing(
-                        s.flag("hearing_enabled", true,
-                                "расшифровывать ли звук из присланных видео: роль слушает та же модель, что говорит"),
-                        s.flag("hearing_voice_notes", true,
-                                "слушать ли голосовые самой модели: без премиума это единственный способ узнать, что в них сказали"),
-                        s.flag("hearing_video_notes", true,
-                                "слушать ли видеокружки самой модели"),
-                        s.flag("hearing_mark_listened", true,
-                                "помечать ли услышанное прослушанным: автор сообщения увидит галочку"),
-                        s.integer("mark_heard_delay_seconds", 4,
-                                "до скольких секунд дотягивать отметку о прослушивании: ноль — отмечать сразу"),
-                        s.path("hearing_cache_dir", "cache/hearing", "кэш услышанного"),
-                        s.get("hearing_model", "", "модель слуха; пусто — основная llm_model")),
-                new Camera(
-                        s.flag("camera_enabled", true, "может ли делать снимки"),
-                        s.get("camera_base_url", "https://aihorde.net/api/v2/", "адрес очереди рисования"),
-                        s.get("camera_api_key", "", "ключ очереди рисования"),
-                        java.util.List.of(s.get("camera_models",
-                                "WAI-NSFW-illustrious-SDXL,AMPonyXL,AlbedoBase XL (SDXL),Nova Anime XL",
-                                "модели рисования через запятую").split(",")),
-                        s.path("camera_gallery", "data/gallery", "галерея снимков"),
-                        s.integer("camera_max_trials", 3, "сколько раз переснимать, пока снимок не удастся"),
-                        s.integer("camera_queue_minutes", 60,
-                                "сколько минут ждать своей очереди в сети добровольцев")),
+                readVision(s),
+                readVoice(s),
+                readHearing(s),
+                readCamera(s),
                 s.get("web_search_url", "https://ollama.com/api/web_search", "адрес поиска в сети"),
                 s.get("web_search_key", "", "ключ поиска в сети; пустой — поиска не будет"),
-                new Llm(
-                        s.require("llm_base_url", "адрес модели"),
-                        s.require("llm_model", "название модели"),
-                        s.require("llm_api_key", "ключ модели"),
-                        s.fraction("llm_temperature", 0.2, "температура модели"),
-                        s.get("llm_proxy", "",
-                                "HTTP-прокси для запросов к ИИ: host:port; пусто — напрямую"),
-                        s.get("fallback_model", "", "резерв разговорной модели при квоте; пусто — без резерва").strip(),
-                        s.inherit("fallback_base_url", s.require("llm_base_url", "адрес модели"),
-                                "адрес резервной модели; пусто — основной адрес"),
-                        s.inherit("fallback_api_key", s.require("llm_api_key", "ключ модели"),
-                                "ключ резервной модели; пусто — основной ключ"),
-                        providerSlugs(s.get("llm_provider_only", "",
-                                "белый список провайдеров через запятую; пусто — любой")),
-                        providerSlugs(s.get("llm_provider_ignore", "",
-                                "чёрный список провайдеров через запятую")),
-                        providerSlugs(s.get("llm_provider_order", "",
-                                "приоритетный порядок провайдеров через запятую")),
-                        providerSort(s.get("llm_provider_sort", "",
-                                "сортировка провайдеров: price, throughput или latency")),
-                        providerAllowFallbacks(s.get("llm_provider_allow_fallbacks", "",
-                                "разрешать ли переход к другому провайдеру: true или false")),
-                        providerMaxPrice(s.get("llm_provider_max_price_prompt", "",
-                                "потолок цены входа за миллион токенов"), "llm_provider_max_price_prompt"),
-                        providerMaxPrice(s.get("llm_provider_max_price_completion", "",
-                                "потолок цены выхода за миллион токенов"), "llm_provider_max_price_completion")),
+                readLlm(s),
                 s.get("embedding_model", "openai/text-embedding-3-large", "модель для векторов памяти"),
                 s.inherit("embedding_base_url", s.require("llm_base_url", "адрес модели"),
                         "адрес эмбеддингов; пусто — основной адрес"),
@@ -502,6 +425,103 @@ public record Config(
                                 "сколько своих реплик держать для сравнения")));
         s.sync();
         return config;
+    }
+
+    private static Vision readVision(Settings s) {
+        return new Vision(
+                s.flag("vision_enabled", true, "видит ли она картинки и видео"),
+                s.inherit("vision_base_url", s.require("llm_base_url", "адрес модели"),
+                        "адрес зрения; пусто — основной адрес"),
+                s.inherit("vision_api_key", s.require("llm_api_key", "ключ модели"),
+                        "ключ зрения; пусто — основной ключ"),
+                // глаза живут на том же адресе, что и разговор: та же
+                // модель умеет и смотреть. Своё имя оставляют только тогда,
+                // когда для картинок хотят другую модель — чужое имя адрес
+                // не знает и отвечает сорок первым
+                s.inherit("vision_model", s.require("llm_model", "название модели"),
+                        "модель зрения для важного; пусто — та же, что говорит"),
+                s.inherit("vision_model_cheap", s.require("llm_model", "название модели"),
+                        "дешёвая модель зрения: стикеры, аватарки; пусто — та же, что говорит"),
+                s.path("vision_cache_dir", "cache/images", "кэш описаний картинок"),
+                s.integer("vision_recent_messages", 8,
+                        "у скольких последних сообщений разглядывать вложения"),
+                s.flag("vision_video_in_channels", false,
+                        "разбирать ли ролики в каналах покадрово; обычно хватает заставки"));
+    }
+
+    private static Voice readVoice(Settings s) {
+        return new Voice(
+                s.flag("voice_enabled", true, "может ли записывать голосовые"),
+                s.inherit("voice_base_url", s.require("llm_base_url", "адрес модели"),
+                        "адрес синтеза речи"),
+                s.inherit("voice_api_key", s.require("llm_api_key", "ключ модели"),
+                        "ключ синтеза речи"),
+                s.get("voice_model", "google/gemini-3.1-flash-tts-preview", "модель синтеза речи"),
+                s.get("voice_name", "Leda", "голос"),
+                s.get("voice_language", "ru", "язык речи: без него синтез угадывает его по тексту"),
+                s.fraction("voice_speed", 1.2, "скорость речи"),
+                s.integer("voice_sample_rate", 24000, "частота дискретизации синтеза"),
+                s.integer("voice_bitrate", 24000, "битрейт голосового сообщения"),
+                s.path("voice_dir", "data/voice_messages", "куда складывать записанные голосовые"));
+    }
+
+    private static Hearing readHearing(Settings s) {
+        return new Hearing(
+                s.flag("hearing_enabled", true,
+                        "расшифровывать ли звук из присланных видео: роль слушает та же модель, что говорит"),
+                s.flag("hearing_voice_notes", true,
+                        "слушать ли голосовые самой модели: без премиума это единственный способ узнать, что в них сказали"),
+                s.flag("hearing_video_notes", true,
+                        "слушать ли видеокружки самой модели"),
+                s.flag("hearing_mark_listened", true,
+                        "помечать ли услышанное прослушанным: автор сообщения увидит галочку"),
+                s.integer("mark_heard_delay_seconds", 4,
+                        "до скольких секунд дотягивать отметку о прослушивании: ноль — отмечать сразу"),
+                s.path("hearing_cache_dir", "cache/hearing", "кэш услышанного"),
+                s.get("hearing_model", "", "модель слуха; пусто — основная llm_model"));
+    }
+
+    private static Camera readCamera(Settings s) {
+        return new Camera(
+                s.flag("camera_enabled", true, "может ли делать снимки"),
+                s.get("camera_base_url", "https://aihorde.net/api/v2/", "адрес очереди рисования"),
+                s.get("camera_api_key", "", "ключ очереди рисования"),
+                java.util.List.of(s.get("camera_models",
+                        "WAI-NSFW-illustrious-SDXL,AMPonyXL,AlbedoBase XL (SDXL),Nova Anime XL",
+                        "модели рисования через запятую").split(",")),
+                s.path("camera_gallery", "data/gallery", "галерея снимков"),
+                s.integer("camera_max_trials", 3, "сколько раз переснимать, пока снимок не удастся"),
+                s.integer("camera_queue_minutes", 60,
+                        "сколько минут ждать своей очереди в сети добровольцев"));
+    }
+
+    private static Llm readLlm(Settings s) {
+        return new Llm(
+                s.require("llm_base_url", "адрес модели"),
+                s.require("llm_model", "название модели"),
+                s.require("llm_api_key", "ключ модели"),
+                s.fraction("llm_temperature", 0.2, "температура модели"),
+                s.get("llm_proxy", "",
+                        "HTTP-прокси для запросов к ИИ: host:port; пусто — напрямую"),
+                s.get("fallback_model", "", "резерв разговорной модели при квоте; пусто — без резерва").strip(),
+                s.inherit("fallback_base_url", s.require("llm_base_url", "адрес модели"),
+                        "адрес резервной модели; пусто — основной адрес"),
+                s.inherit("fallback_api_key", s.require("llm_api_key", "ключ модели"),
+                        "ключ резервной модели; пусто — основной ключ"),
+                providerSlugs(s.get("llm_provider_only", "",
+                        "белый список провайдеров через запятую; пусто — любой")),
+                providerSlugs(s.get("llm_provider_ignore", "",
+                        "чёрный список провайдеров через запятую")),
+                providerSlugs(s.get("llm_provider_order", "",
+                        "приоритетный порядок провайдеров через запятую")),
+                providerSort(s.get("llm_provider_sort", "",
+                        "сортировка провайдеров: price, throughput или latency")),
+                providerAllowFallbacks(s.get("llm_provider_allow_fallbacks", "",
+                        "разрешать ли переход к другому провайдеру: true или false")),
+                providerMaxPrice(s.get("llm_provider_max_price_prompt", "",
+                        "потолок цены входа за миллион токенов"), "llm_provider_max_price_prompt"),
+                providerMaxPrice(s.get("llm_provider_max_price_completion", "",
+                        "потолок цены выхода за миллион токенов"), "llm_provider_max_price_completion"));
     }
 
     /** Слаги провайдеров: пробелы и пустые элементы по краям списка не считаются. */
