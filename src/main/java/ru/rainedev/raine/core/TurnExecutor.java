@@ -338,6 +338,107 @@ final class TurnExecutor {
                     Duration.between(lastTalk, Instant.now()).toMinutes());
             return;
         }
+        Turn turn = beginTurn(notification, resuming);
+        boolean recallMemories = turn.recall;
+        for (int step = turn.step; step < MAX_STEPS_PER_NOTIFICATION; step++) {
+            turn.step = step;
+            if (recallMemories) {
+                // память поднимается один раз за ход — на шаге 0, по входящему
+                // сообщению. На шаге 1 и дальше «последние три сообщения» — это
+                // уже мысли модели и ответы тулз, запрос выходит другим, и
+                // каждый шаг вытаскивал новые страницы: 112 077 токенов на одну
+                // реакцию — они же
+                turn.recallSnapshot = recallIntoContext();
+                recallMemories = false;
+                turn.recall = false;
+            }
+            // набор пересобирается каждый шаг: инструменты появляются по ходу дела.
+            // открытие чата добавляет отправку — со снимком, снятым заранее, её бы не было
+            Toolbox tools = withFinishingTools(notification.tools());
+            turn.prepared = true;
+            String toolChoice = turn.forceToolCall ? LlmClient.TOOL_CHOICE_REQUIRED : LlmClient.TOOL_CHOICE_AUTO;
+            // дописка про человека стоит рядом с промптом, а не в контексте: в
+            // пересказ для дневника она попасть не должна
+            ChatResponse response = llm.chat(systemPrompt.get() + aboutPerson.apply(notification.personId()),
+                    context, tools.asJson(), toolChoice);
+            turn.prepared = false;
+            turn.step = step + 1;
+            turn.tokens += response.totalTokens();
+
+            if (step == 0) {
+                response = retryAfterPolicyFilter(turn, notification, tools, toolChoice, response);
+            }
+            List<ToolCall> calls = response.toolCalls();
+
+            // мысли и намерения — то, ради чего вообще стоит смотреть в лог
+            if (response.text() != null && !response.text().isBlank()) {
+                log.info("Мысли: {}", response.text().strip());
+            }
+            if (!calls.isEmpty()) {
+                log.info("Действия: {}", calls.stream().map(ToolCall::name).toList());
+            }
+
+            if (calls.isEmpty()) {
+                if (handleEmptyStep(turn, response, step)) {
+                    return;
+                }
+                continue;
+            }
+            turn.emptySteps = 0;
+
+            Toolbox.StepResult stepResult;
+            try {
+                // инструменты открытого чата остаются до конца хода, а не до конца
+                // шага: иначе на следующем шаге вернутся инструменты прежнего чата,
+                // и реакция или сообщение уйдут не туда
+                stepResult = tools.invokeStep(calls, appeared -> {
+                    tools.add(appeared);
+                    notification.tools().add(appeared);
+                });
+                ContextHygiene.removeSpentOpen(notification, calls, stepResult.results());
+            } catch (Toolbox.PartialFailure e) {
+                if (handlePartialFailure(turn, notification, response, calls, e, step)) {
+                    return;
+                }
+                continue;
+            } catch (LowQualityException e) {
+                if (handleLowQuality(turn, response, e, step)) {
+                    return;
+                }
+                continue;
+            }
+
+            context.add(response.firstMessage().orElseThrow());
+            for (Message result : stepResult.results()) {
+                ContextHygiene.appendContext(context, result);
+            }
+
+            if (stepResult.replyDelivered()) {
+                turn.replyDelivered = true;
+            }
+
+            if (!stepResult.visibleAction().isEmpty()) {
+                turn.lastAction = stepResult.visibleAction();
+            }
+
+            if (stepFinishes(notification, calls, stepResult.visibleAction(), stepResult.replyDelivered())) {
+                // действие сделано — дальше ход решает endTurn
+                finishTurn(turn, step + 1, response.totalTokens() >= contextTokenLimit);
+                return;
+            }
+
+            if (!tools.isEmpty()) {
+                ContextHygiene.appendToLast(context, ContextHygiene.NEXT_ACTION_PREFIX + String.join(", ", tools.names()));
+            }
+        }
+
+        reportCost(turn.startedAt, turn.tokens, MAX_STEPS_PER_NOTIFICATION);
+        log.warn("Достигнут предел шагов — прекращаем ход принудительно");
+        endTurn(turn);
+        active = null;
+    }
+
+    private Turn beginTurn(Notification notification, boolean resuming) {
         if (!resuming) {
             active = new Turn(notification, contextResetVersion);
             if (notification.trigger() == Notification.Trigger.IMPULSE) {
@@ -349,8 +450,6 @@ final class TurnExecutor {
             }
         }
         Turn turn = active;
-        long startedAt = turn.startedAt;
-        long spentTokens = turn.tokens;
         // откуда чат и кому этот ход отвечает: снимается один раз на вход и для
         // зрителя, и для разговора, который из него выйдет
         Origin from = notification.chatId() == 0 ? null : chatOrigin.apply(notification.chatId());
@@ -379,227 +478,139 @@ final class TurnExecutor {
                 noteOrigin(from);
             }
         }
-        boolean recallMemories = turn.recall;
-        for (int step = turn.step; step < MAX_STEPS_PER_NOTIFICATION; step++) {
-            turn.step = step;
-            if (recallMemories) {
-                // память поднимается один раз за ход — на шаге 0, по входящему
-                // сообщению. На шаге 1 и дальше «последние три сообщения» — это
-                // уже мысли модели и ответы тулз, запрос выходит другим, и
-                // каждый шаг вытаскивал новые страницы: 112 077 токенов на одну
-                // реакцию — они же
-                turn.recallSnapshot = recallIntoContext();
-                recallMemories = false;
-                turn.recall = false;
-            }
-            // набор пересобирается каждый шаг: инструменты появляются по ходу дела.
-            // открытие чата добавляет отправку — со снимком, снятым заранее, её бы не было
-            Toolbox tools = withFinishingTools(notification.tools());
-            turn.prepared = true;
-            String toolChoice = turn.forceToolCall ? LlmClient.TOOL_CHOICE_REQUIRED : LlmClient.TOOL_CHOICE_AUTO;
-            // дописка про человека стоит рядом с промптом, а не в контексте: в
-            // пересказ для дневника она попасть не должна
-            ChatResponse response = llm.chat(systemPrompt.get() + aboutPerson.apply(notification.personId()),
-                    context, tools.asJson(), toolChoice);
-            turn.prepared = false;
-            turn.step = step + 1;
-            spentTokens += response.totalTokens();
-            turn.tokens = spentTokens;
-            List<ToolCall> calls = response.toolCalls();
+        return turn;
+    }
 
-            // Пустой ответ с finish_reason=content_filter — вердикт входной
-            // безопасности, а не забывчивость. Утро 18.11 показало, что он
-            // выпадает и на тот же самый текст минутой позже (отказ 09:31:48,
-            // успех 09:32:47 при идентичном промпте), поэтому один повтор того
-            // же запроса стоит денег, но не бьётся в стенку. Больше одного —
-            // снова стенка: платится весь контекст.
-            if (step == 0 && calls.isEmpty() && filteredByPolicy(response)
-                    && !turn.filterRetried && !stopping.getAsBoolean()) {
-                turn.filterRetried = true;
-                log.warn("Отказ контент-фильтром на шаге 0 ({} токенов) — повторяю шаг без вклейки памяти",
-                        response.totalTokens());
-                // Страницы дневника — единственное, что этот ход принёс сам и что
-                // он умеет снять: повтор без них идёт уже другим запросом, а не
-                // дословно тем, который фильтр забраковал (вечер 18.11: 21 679
-                // токенов дважды подряд). Ответить без воспоминаний лучше, чем
-                // промолчать из-за отказа, а снятые страницы вернутся в выборку.
-                undoRecall(turn);
-                pause.accept(filterRetryPause);
-                if (!stopping.getAsBoolean()) {
-                    response = llm.chat(systemPrompt.get() + aboutPerson.apply(notification.personId()),
-                            context, tools.asJson(), toolChoice);
-                    spentTokens += response.totalTokens();
-                    turn.tokens = spentTokens;
-                    calls = response.toolCalls();
-                    log.warn("Повтор: finish_reason={}, вызовов {}, токенов {}, за ход всего {}",
-                            response.finishReason(), calls.size(), response.totalTokens(), spentTokens);
-                }
-            }
-
-            // мысли и намерения — то, ради чего вообще стоит смотреть в лог
-            if (response.text() != null && !response.text().isBlank()) {
-                log.info("Мысли: {}", response.text().strip());
-            }
-            if (!calls.isEmpty()) {
-                log.info("Действия: {}", calls.stream().map(ToolCall::name).toList());
-            }
-
-            if (calls.isEmpty()) {
-                // пустота пустоте рознь: без finish_reason в журнале остаётся
-                // только номер шага, а отказ фильтра неотличим от «поболтала»
-                String reason = response.finishReason();
-                log.warn("Модель не вызвала ни одного инструмента: шаг {}, finish_reason={}, текста {} симв., "
-                                + "токенов {}",
-                        step, reason.isBlank() ? "нет" : reason, response.text().length(), response.totalTokens());
-                if (filteredByPolicy(response)) {
-                    // это не забывчивость, а вердикт: напоминание под required
-                    // лишь умножит счёт, а повтор выше уже был свой
-                    log.warn("Модель отказала контент-фильтром — ход прекращён{}",
-                            turn.filterRetried ? " и после повтора" : "");
-                    undoRecall(turn);
-                    reportCost(startedAt, spentTokens, step + 1);
-                    endTurn(turn);
-                    active = null;
-                    return;
-                }
-                if (++turn.emptySteps >= MAX_EMPTY_STEPS) {
-                    // страховка от любой другой молчаливой петли, а не только от фильтра
-                    log.warn("Подряд {} шагов без вызова инструментов — ход прекращён", turn.emptySteps);
-                    reportCost(startedAt, spentTokens, step + 1);
-                    endTurn(turn);
-                    active = null;
-                    return;
-                }
-                // Черновик остаётся в истории: на следующем шаге модель обязана
-                // вызвать то, что замыслила. Без своего текста она выбирала заново:
-                // 23:57:55 — «intention: поставить реакцию на последние сообщения»,
-                // а шаг 1 под required ответил wait. В пересказ дневника этот блок
-                // не уезжает: её заметки о намерениях снимает withoutMentalNotes.
-                if (!response.text().isBlank()) {
-                    context.add(response.firstMessage().orElseThrow());
-                }
-                // ответ текстом действием не является — напоминаем, и до конца
-                // хода текст запрещён: каждый следующий шаг обязан содержать вызов
-                ContextHygiene.appendContext(context, Message.user(ContextHygiene.BE_TOOL_CENTRIC));
-                turn.forceToolCall = true;
-                continue;
-            }
-            turn.emptySteps = 0;
-
-            Toolbox.StepResult stepResult;
-            try {
-                // инструменты открытого чата остаются до конца хода, а не до конца
-                // шага: иначе на следующем шаге вернутся инструменты прежнего чата,
-                // и реакция или сообщение уйдут не туда
-                stepResult = tools.invokeStep(calls, appeared -> {
-                    tools.add(appeared);
-                    notification.tools().add(appeared);
-                });
-                ContextHygiene.removeSpentOpen(notification, calls, stepResult.results());
-            } catch (Toolbox.PartialFailure e) {
-                // Earlier actions are real: retain the complete tool protocol and do not replay them.
-                ContextHygiene.removeSpentOpen(notification, calls, e.results());
-                context.add(response.firstMessage().orElseThrow());
-                for (Message result : e.results()) {
-                    ContextHygiene.appendContext(context, result);
-                }
-                if (!e.visibleAction().isEmpty()) {
-                    turn.lastAction = e.visibleAction();
-                }
-                if (e.replyDelivered()) {
-                    turn.replyDelivered = true;
-                }
-                List<ToolCall> executedCalls = calls.subList(0, Math.min(e.executedCount(), calls.size()));
-                if (stepFinishes(notification, executedCalls, e.visibleAction(), e.replyDelivered())) {
-                    reportCost(startedAt, spentTokens, step + 1);
-                    if (response.totalTokens() >= contextTokenLimit) {
-                        onContextOverflow.run();
-                    }
-                    endTurn(turn);
-                    active = null;
-                    return;
-                }
-                if (e.getCause() instanceof RepeatRejectedException) {
-                    if (turn.repeatRetried) {
-                        log.info("Повторная переформулировка отклонена антиповтором — завершаю ход");
-                        reportCost(startedAt, spentTokens, step + 1);
-                        if (response.totalTokens() >= contextTokenLimit) {
-                            onContextOverflow.run();
-                        }
-                        endTurn(turn);
-                        active = null;
-                        return;
-                    }
-                    turn.repeatRetried = true;
-                }
-                if (response.totalTokens() >= contextTokenLimit) {
-                    reportCost(startedAt, spentTokens, step + 1);
-                    onContextOverflow.run();
-                    endTurn(turn);
-                    active = null;
-                    return;
-                }
-                ContextHygiene.appendToLast(context, ContextHygiene.PARTIAL_NOTE_PREFIX + e.getMessage());
-                continue;
-            } catch (LowQualityException e) {
-                if (e instanceof RepeatRejectedException) {
-                    if (turn.repeatRetried) {
-                        log.info("Повторная переформулировка отклонена антиповтором — завершаю ход");
-                        reportCost(startedAt, spentTokens, step + 1);
-                        if (response.totalTokens() >= contextTokenLimit) {
-                            onContextOverflow.run();
-                        }
-                        endTurn(turn);
-                        active = null;
-                        return;
-                    }
-                    turn.repeatRetried = true;
-                }
-                // откат: сообщение модели в контекст не попадает, вместо него — подсказка
-                log.info("Ответ низкого качества, пробуем иначе: {}", e.getMessage());
-                ContextHygiene.appendContext(context, Message.user(e.getMessage()));
-                if (response.totalTokens() >= contextTokenLimit) {
-                    log.warn("Контекст переполнен, а подходящий ответ не найден — сбрасываем");
-                    reportCost(startedAt, spentTokens, step + 1);
-                    onContextOverflow.run();
-                    endTurn(turn);
-                    active = null;
-                    return;
-                }
-                continue;
-            }
-
-            context.add(response.firstMessage().orElseThrow());
-            for (Message result : stepResult.results()) {
-                ContextHygiene.appendContext(context, result);
-            }
-
-            if (stepResult.replyDelivered()) {
-                turn.replyDelivered = true;
-            }
-
-            if (!stepResult.visibleAction().isEmpty()) {
-                turn.lastAction = stepResult.visibleAction();
-            }
-
-            if (stepFinishes(notification, calls, stepResult.visibleAction(), stepResult.replyDelivered())) {
-                reportCost(startedAt, spentTokens, step + 1);
-                if (response.totalTokens() >= contextTokenLimit) {
-                    onContextOverflow.run();
-                }
-                // действие сделано — дальше ход решает endTurn
-                endTurn(turn);
-                active = null;
-                return;
-            }
-
-            if (!tools.isEmpty()) {
-                ContextHygiene.appendToLast(context, ContextHygiene.NEXT_ACTION_PREFIX + String.join(", ", tools.names()));
-            }
+    // Пустой ответ с finish_reason=content_filter — вердикт входной
+    // безопасности, а не забывчивость. Утро 18.11 показало, что он
+    // выпадает и на тот же самый текст минутой позже (отказ 09:31:48,
+    // успех 09:32:47 при идентичном промпте), поэтому один повтор того
+    // же запроса стоит денег, но не бьётся в стенку. Больше одного —
+    // снова стенка: платится весь контекст.
+    private ChatResponse retryAfterPolicyFilter(Turn turn, Notification notification, Toolbox tools,
+                                                String toolChoice, ChatResponse initial) {
+        if (!initial.toolCalls().isEmpty() || !filteredByPolicy(initial)
+                || turn.filterRetried || stopping.getAsBoolean()) {
+            return initial;
         }
+        turn.filterRetried = true;
+        log.warn("Отказ контент-фильтром на шаге 0 ({} токенов) — повторяю шаг без вклейки памяти",
+                initial.totalTokens());
+        // Страницы дневника — единственное, что этот ход принёс сам и что
+        // он умеет снять: повтор без них идёт уже другим запросом, а не
+        // дословно тем, который фильтр забраковал (вечер 18.11: 21 679
+        // токенов дважды подряд). Ответить без воспоминаний лучше, чем
+        // промолчать из-за отказа, а снятые страницы вернутся в выборку.
+        undoRecall(turn);
+        pause.accept(filterRetryPause);
+        if (stopping.getAsBoolean()) {
+            return initial;
+        }
+        ChatResponse retried = llm.chat(systemPrompt.get() + aboutPerson.apply(notification.personId()),
+                context, tools.asJson(), toolChoice);
+        turn.tokens += retried.totalTokens();
+        log.warn("Повтор: finish_reason={}, вызовов {}, токенов {}, за ход всего {}",
+                retried.finishReason(), retried.toolCalls().size(), retried.totalTokens(), turn.tokens);
+        return retried;
+    }
 
-        reportCost(startedAt, spentTokens, MAX_STEPS_PER_NOTIFICATION);
-        log.warn("Достигнут предел шагов — прекращаем ход принудительно");
+    private boolean handleEmptyStep(Turn turn, ChatResponse response, int step) {
+        // пустота пустоте рознь: без finish_reason в журнале остаётся
+        // только номер шага, а отказ фильтра неотличим от «поболтала»
+        String reason = response.finishReason();
+        log.warn("Модель не вызвала ни одного инструмента: шаг {}, finish_reason={}, текста {} симв., "
+                        + "токенов {}",
+                step, reason.isBlank() ? "нет" : reason, response.text().length(), response.totalTokens());
+        if (filteredByPolicy(response)) {
+            // это не забывчивость, а вердикт: напоминание под required
+            // лишь умножит счёт, а повтор выше уже был свой
+            log.warn("Модель отказала контент-фильтром — ход прекращён{}",
+                    turn.filterRetried ? " и после повтора" : "");
+            undoRecall(turn);
+            finishTurn(turn, step + 1, false);
+            return true;
+        }
+        if (++turn.emptySteps >= MAX_EMPTY_STEPS) {
+            // страховка от любой другой молчаливой петли, а не только от фильтра
+            log.warn("Подряд {} шагов без вызова инструментов — ход прекращён", turn.emptySteps);
+            finishTurn(turn, step + 1, false);
+            return true;
+        }
+        // Черновик остаётся в истории: на следующем шаге модель обязана
+        // вызвать то, что замыслила. Без своего текста она выбирала заново:
+        // 23:57:55 — «intention: поставить реакцию на последние сообщения»,
+        // а шаг 1 под required ответил wait. В пересказ дневника этот блок
+        // не уезжает: её заметки о намерениях снимает withoutMentalNotes.
+        if (!response.text().isBlank()) {
+            context.add(response.firstMessage().orElseThrow());
+        }
+        // ответ текстом действием не является — напоминаем, и до конца
+        // хода текст запрещён: каждый следующий шаг обязан содержать вызов
+        ContextHygiene.appendContext(context, Message.user(ContextHygiene.BE_TOOL_CENTRIC));
+        turn.forceToolCall = true;
+        return false;
+    }
+
+    private boolean handlePartialFailure(Turn turn, Notification notification, ChatResponse response,
+                                         List<ToolCall> calls, Toolbox.PartialFailure failure, int step) {
+        // Earlier actions are real: retain the complete tool protocol and do not replay them.
+        ContextHygiene.removeSpentOpen(notification, calls, failure.results());
+        context.add(response.firstMessage().orElseThrow());
+        for (Message result : failure.results()) {
+            ContextHygiene.appendContext(context, result);
+        }
+        if (!failure.visibleAction().isEmpty()) {
+            turn.lastAction = failure.visibleAction();
+        }
+        if (failure.replyDelivered()) {
+            turn.replyDelivered = true;
+        }
+        List<ToolCall> executedCalls = calls.subList(0, Math.min(failure.executedCount(), calls.size()));
+        if (stepFinishes(notification, executedCalls, failure.visibleAction(), failure.replyDelivered())) {
+            finishTurn(turn, step + 1, response.totalTokens() >= contextTokenLimit);
+            return true;
+        }
+        if (failure.getCause() instanceof RepeatRejectedException) {
+            if (turn.repeatRetried) {
+                log.info("Повторная переформулировка отклонена антиповтором — завершаю ход");
+                finishTurn(turn, step + 1, response.totalTokens() >= contextTokenLimit);
+                return true;
+            }
+            turn.repeatRetried = true;
+        }
+        if (response.totalTokens() >= contextTokenLimit) {
+            finishTurn(turn, step + 1, true);
+            return true;
+        }
+        ContextHygiene.appendToLast(context, ContextHygiene.PARTIAL_NOTE_PREFIX + failure.getMessage());
+        return false;
+    }
+
+    private boolean handleLowQuality(Turn turn, ChatResponse response, LowQualityException failure, int step) {
+        if (failure instanceof RepeatRejectedException) {
+            if (turn.repeatRetried) {
+                log.info("Повторная переформулировка отклонена антиповтором — завершаю ход");
+                finishTurn(turn, step + 1, response.totalTokens() >= contextTokenLimit);
+                return true;
+            }
+            turn.repeatRetried = true;
+        }
+        // откат: сообщение модели в контекст не попадает, вместо него — подсказка
+        log.info("Ответ низкого качества, пробуем иначе: {}", failure.getMessage());
+        ContextHygiene.appendContext(context, Message.user(failure.getMessage()));
+        if (response.totalTokens() >= contextTokenLimit) {
+            log.warn("Контекст переполнен, а подходящий ответ не найден — сбрасываем");
+            finishTurn(turn, step + 1, true);
+            return true;
+        }
+        return false;
+    }
+
+    private void finishTurn(Turn turn, int steps, boolean overflow) {
+        reportCost(turn.startedAt, turn.tokens, steps);
+        if (overflow) {
+            onContextOverflow.run();
+        }
         endTurn(turn);
         active = null;
     }
