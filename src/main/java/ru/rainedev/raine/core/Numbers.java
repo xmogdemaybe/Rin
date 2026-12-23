@@ -1,6 +1,9 @@
 package ru.rainedev.raine.core;
 
 import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -20,18 +23,21 @@ public final class Numbers {
 
     private Numbers() {}
 
+    /**
+     * Наибольшее целое, которое double хранит без потери цифры: два в 53-й степени минус один.
+     */
+    private static final double EXACT_LIMIT = 9_007_199_254_740_991D;
+
     /** @return число из поля, если его вообще удалось прочитать */
     public static Optional<Long> longFrom(JsonNode node) {
         if (node == null || node.isNull() || node.isMissingNode()) {
             return Optional.empty();
         }
-        if (node.canConvertToLong()) {
+        if (node.isIntegralNumber() && node.canConvertToLong()) {
             return Optional.of(node.longValue());
         }
-        if (node.isNumber()) {
-            long coerced = (long) node.doubleValue();
-            log.warn("Число {} приведено к целому: {}", node, coerced);
-            return Optional.of(coerced);
+        if (node.isFloatingPointNumber()) {
+            return exact(node.doubleValue(), node.asText());
         }
         String text = node.asText("").strip();
         if (text.isEmpty()) {
@@ -43,13 +49,29 @@ public final class Numbers {
             // может оказаться дробным или в научной записи
         }
         try {
-            long coerced = (long) Double.parseDouble(text);
-            log.warn("Строка \"{}\" приведена к целому: {}", text, coerced);
-            return Optional.of(coerced);
+            return exact(Double.parseDouble(text), text);
         } catch (NumberFormatException e) {
             log.warn("Не удалось прочитать число из {}", node);
             return Optional.empty();
         }
+    }
+
+    /**
+     * Дробное число становится целым только тогда, когда целое в нём настоящее:
+     * без дробной части и не больше {@link #EXACT_LIMIT}.
+     * <p>
+     * Идентификатор стикера — 18–19 знаков, и шлюз отдаёт его через double, то
+     * есть уже округлённым («5.4117508770590394e+17» вместо
+     * «541175087705903941»). Молча превратить такое в целое значит взять
+     * соседний стикер из того же пака — он ведь существует. Пустой ответ
+     * честнее: инструмент попросит прислать id текстом, как он напечатан.
+     */
+    private static Optional<Long> exact(double value, String written) {
+        if (value != Math.rint(value) || Math.abs(value) > EXACT_LIMIT) {
+            log.warn("Идентификатор {} пришёл дробным числом — точного целого в нём нет", written);
+            return Optional.empty();
+        }
+        return Optional.of((long) value);
     }
 
     /**
@@ -72,5 +94,30 @@ public final class Numbers {
     /** @param fallback чем заменить, если прочитать не вышло */
     public static long longAt(JsonNode arguments, String field, long fallback) {
         return longAt(arguments, field).orElse(fallback);
+    }
+
+    /**
+     * Список идентификаторов в одном поле: модель пишет их то через запятую,
+     * то через пробел, то настоящим JSON-списком. Мусорное слово среди номеров
+     * пропускаем, а не выбрасываем весь запрос; числа в научной записи читаем
+     * так же, как в одиночном поле, — иначе id молча терялись и удаление
+     * промахивалось мимо сообщения.
+     */
+    public static List<Long> idsAt(JsonNode arguments, String field) {
+        List<Long> ids = new ArrayList<>();
+        JsonNode given = arguments == null ? null : arguments.get(field);
+        if (given == null || given.isNull() || given.isMissingNode()) {
+            return ids;
+        }
+        if (given.isArray()) {
+            for (JsonNode item : given) {
+                longFrom(item).ifPresent(ids::add);
+            }
+            return ids;
+        }
+        for (String part : given.asText("").split("[,;\\s]+")) {
+            longFrom(JsonNodeFactory.instance.textNode(part)).ifPresent(ids::add);
+        }
+        return ids;
     }
 }

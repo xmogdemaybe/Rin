@@ -14,17 +14,43 @@ import org.slf4j.LoggerFactory;
  */
 public interface TelegramActions {
 
-    /** @return идентификатор отправленного сообщения, 0 если отправки не было */
+    /**
+     * @return идентификатор отправленного сообщения
+     * @throws RuntimeException в безопасном режиме — молчаливый ноль здесь хуже
+     *         отказа: по нему правят сообщение, которого нет
+     */
     long sendMessage(long chatId, String text, Long replyToMessageId);
 
     void openChat(long chatId);
 
     void closeChat(long chatId);
 
+    /**
+     * Открытие истории — то, по чему автор видит, что её посмотрели. Без этой
+     * пары просмотр остался бы невидимым, как если бы она ничего не открывала.
+     */
+    void openStory(long storyPosterChatId, int storyId);
+
+    void closeStory(long storyPosterChatId, int storyId);
+
     /** Снимает «печатает...»: иначе индикатор висит ещё несколько секунд после ухода. */
     void stopTyping(long chatId);
 
     void markRead(long chatId, long[] messageIds);
+
+    /**
+     * Отметка «прослушано»: по ней автор видит, что голосовое или кружок
+     * открыли. У содержимого с самоудалением она ещё и запускает таймер,
+     * поэтому такие сообщения не помечают.
+     */
+    void openContent(long chatId, long messageId);
+
+    /**
+     * Возвращает чат в непрочитанные. Telegram хранит это отдельным флагом,
+     * а не счётчиком сообщений, и снимает флаг сам, стоит чат прочитать, —
+     * поэтому отметка не может повиснуть навечно.
+     */
+    void markUnread(long chatId);
 
     /** Индикатор «печатает…» — тоже видимое действие на аккаунте. */
     void typing(long chatId);
@@ -34,8 +60,14 @@ public interface TelegramActions {
 
     void react(long chatId, long messageId, String emoji);
 
-    /** Все сообщения разом: в Telegram это одна связка, а не несколько пересылок. */
-    void forward(long toChatId, long fromChatId, long[] messageIds);
+    /**
+     * Все сообщения разом: в Telegram это одна связка, а не несколько пересылок.
+     *
+     * @return сколько сообщений Telegram действительно переслал
+     * @throws RuntimeException в безопасном режиме — молчаливый ноль здесь хуже
+     *         отказа: по нему повторяют пересылку и дублируют то, что уже дошло
+     */
+    int forward(long toChatId, long fromChatId, long[] messageIds);
 
     void deleteMessage(long chatId, long messageId);
 
@@ -44,15 +76,58 @@ public interface TelegramActions {
 
     void blockAndLeave(long chatId);
 
-    void sendSticker(long chatId, Telegram.StickerRef sticker, Long replyToMessageId);
+    /**
+     * @return идентификатор отправленного сообщения — по нему снимок чата
+     *         узнаёт своё же и не печатает стикер второй раз
+     * @throws RuntimeException в безопасном режиме — молчаливый ноль здесь хуже
+     *         отказа: по нему отмечают отправленным то, чего нет
+     */
+    long sendSticker(long chatId, Telegram.StickerRef sticker, Long replyToMessageId);
 
     void saveSticker(Telegram.StickerRef sticker);
 
     void saveContact(long userId, String firstName, String lastName);
 
-    void sendVoice(long chatId, java.nio.file.Path file, int seconds);
+    /**
+     * @return идентификатор отправленного сообщения — по нему снимок чата
+     *         узнаёт своё же и не печатает вложение второй раз
+     * @throws RuntimeException в безопасном режиме
+     */
+    long sendVoice(long chatId, java.nio.file.Path file, int seconds);
 
-    void sendPhoto(long chatId, java.nio.file.Path file, String caption);
+    /**
+     * @return идентификатор отправленного сообщения — по нему снимок чата
+     *         узнаёт своё же и не печатает снимок с подписью второй раз
+     * @throws RuntimeException в безопасном режиме
+     */
+    long sendPhoto(long chatId, java.nio.file.Path file, String caption);
+
+    /**
+     * Подписка на канал: действие видимое, аккаунт появляется в списке подписчиков.
+     *
+     * @throws RuntimeException в безопасном режиме и если Telegram отказал
+     */
+    void joinChat(long chatId);
+
+    /**
+     * Отписка от канала. В отличие от бана, чат не покидается со скандалом:
+     * она просто перестаёт получать его посты.
+     *
+     * @throws RuntimeException в безопасном режиме и если Telegram отказал
+     */
+    void leaveChat(long chatId);
+
+    /**
+     * Выкладывание истории. Видно всем, кого она выбрала, и висит сутки —
+     * поэтому решение «выкладывать ли» и «кому показывать» принимает владелец настройкой.
+     *
+     * @param activePeriod сколько секунд история живёт
+     * @param audience     кому она будет видна
+     * @return номер выложенной истории
+     * @throws RuntimeException в безопасном режиме
+     */
+    long postStory(long chatId, java.nio.file.Path photo, String caption, int activePeriod,
+                   StoryAudience audience);
 
     void uploadingPhoto(long chatId);
 
@@ -66,16 +141,18 @@ public interface TelegramActions {
 
         private final SimpleTelegramClient client;
         private final Telegram telegram;
-        private final Throttle throttle = new Throttle();
 
         /** Спросить и дождаться ответа, но не бесконечно. */
         private <T extends TdApi.Object> T ask(TdApi.Function<T> request) {
             return Await.reply(throttled().send(request), request.getClass().getSimpleName());
         }
 
-        /** Каждое действие тоже считается обращением к Telegram. */
+        /**
+         * Каждое действие тоже считается обращением к Telegram — и проходит через
+         * тот же ограничитель, что и вопросы: свой счётчик удваивал бы частоту.
+         */
         private SimpleTelegramClient throttled() {
-            throttle.allow();
+            telegram.throttle().allow();
             return client;
         }
 
@@ -97,7 +174,11 @@ public interface TelegramActions {
                 replyTo.messageId = replyToMessageId;
                 request.replyTo = replyTo;
             }
-            return ask(request).id;
+            long id = ask(request).id;
+            if (telegram != null) {
+                telegram.rememberSent(chatId, id);
+            }
+            return id;
         }
 
         @Override
@@ -111,6 +192,16 @@ public interface TelegramActions {
         }
 
         @Override
+        public void openStory(long storyPosterChatId, int storyId) {
+            ask(new TdApi.OpenStory(storyPosterChatId, storyId));
+        }
+
+        @Override
+        public void closeStory(long storyPosterChatId, int storyId) {
+            ask(new TdApi.CloseStory(storyPosterChatId, storyId));
+        }
+
+        @Override
         public void stopTyping(long chatId) {
             TdApi.SendChatAction action = new TdApi.SendChatAction();
             action.chatId = chatId;
@@ -121,6 +212,18 @@ public interface TelegramActions {
         @Override
         public void markRead(long chatId, long[] messageIds) {
             throttled().send(new TdApi.ViewMessages(chatId, messageIds, null, false));
+        }
+
+        @Override
+        public void openContent(long chatId, long messageId) {
+            // отметка нужна автору, а не ей: ждать её подтверждения в разборе
+            // вложений незачем
+            throttled().send(new TdApi.OpenMessageContent(chatId, messageId));
+        }
+
+        @Override
+        public void markUnread(long chatId) {
+            throttled().send(new TdApi.ToggleChatIsMarkedAsUnread(chatId, true));
         }
 
         @Override
@@ -153,7 +256,7 @@ public interface TelegramActions {
         }
 
         @Override
-        public void forward(long toChatId, long fromChatId, long[] messageIds) {
+        public int forward(long toChatId, long fromChatId, long[] messageIds) {
             TdApi.ForwardMessages request = new TdApi.ForwardMessages();
             request.chatId = toChatId;
             request.fromChatId = fromChatId;
@@ -162,7 +265,24 @@ public interface TelegramActions {
             // от своего имени
             request.sendCopy = false;
             request.removeCaption = false;
-            ask(request);
+            return forwarded(ask(request));
+        }
+
+        /**
+         * Вместо сообщения, которое переслать не удалось, Telegram возвращает null —
+         * и связка из пяти постов может дойти наполовину без единой ошибки.
+         */
+        static int forwarded(TdApi.Messages answer) {
+            if (answer == null || answer.messages == null) {
+                return 0;
+            }
+            int count = 0;
+            for (TdApi.Message message : answer.messages) {
+                if (message != null) {
+                    count++;
+                }
+            }
+            return count;
         }
 
         @Override
@@ -196,7 +316,7 @@ public interface TelegramActions {
         }
 
         @Override
-        public void sendSticker(long chatId, Telegram.StickerRef sticker, Long replyToMessageId) {
+        public long sendSticker(long chatId, Telegram.StickerRef sticker, Long replyToMessageId) {
             TdApi.InputMessageSticker content = new TdApi.InputMessageSticker();
             // по удалённому идентификатору, а не по локальному: локальный привязан
             // к сессии и после перезапуска указывает в пустоту
@@ -215,7 +335,11 @@ public interface TelegramActions {
                 replyTo.messageId = replyToMessageId;
                 request.replyTo = replyTo;
             }
-            ask(request);
+            long id = ask(request).id;
+            if (telegram != null) {
+                telegram.rememberSent(chatId, id);
+            }
+            return id;
         }
 
         @Override
@@ -233,7 +357,7 @@ public interface TelegramActions {
         }
 
         @Override
-        public void sendPhoto(long chatId, java.nio.file.Path file, String caption) {
+        public long sendPhoto(long chatId, java.nio.file.Path file, String caption) {
             TdApi.InputPhoto photo = new TdApi.InputPhoto();
             photo.photo = new TdApi.InputFileLocal(file.toAbsolutePath().toString());
 
@@ -246,7 +370,29 @@ public interface TelegramActions {
             TdApi.SendMessage request = new TdApi.SendMessage();
             request.chatId = chatId;
             request.inputMessageContent = content;
-            ask(request);
+            return ask(request).id;
+        }
+
+        @Override
+        public long postStory(long chatId, java.nio.file.Path photo, String caption, int activePeriod,
+                              StoryAudience audience) {
+            TdApi.InputStoryContentPhoto content = new TdApi.InputStoryContentPhoto();
+            content.photo = new TdApi.InputFileLocal(photo.toAbsolutePath().toString());
+            content.addedStickerFileIds = new int[0];
+
+            TdApi.PostStory request = new TdApi.PostStory();
+            request.chatId = chatId;
+            request.content = content;
+            // плашки — ссылки, место, погода — рисует клиент поверх снимка.
+            // Их не ставим: пустой список обязателен, а null Telegram не примет
+            request.areas = new TdApi.InputStoryAreas(new TdApi.InputStoryArea[0]);
+            if (caption != null && !caption.isBlank()) {
+                request.caption = new TdApi.FormattedText(caption, new TdApi.TextEntity[0]);
+            }
+            request.privacySettings = audience.request();
+            request.albumIds = new int[0];
+            request.activePeriod = activePeriod;
+            return ask(request).id;
         }
 
         @Override
@@ -266,7 +412,19 @@ public interface TelegramActions {
         }
 
         @Override
-        public void sendVoice(long chatId, java.nio.file.Path file, int seconds) {
+        public void joinChat(long chatId) {
+            TdApi.JoinChat request = new TdApi.JoinChat();
+            request.chatId = chatId;
+            ask(request);
+        }
+
+        @Override
+        public void leaveChat(long chatId) {
+            ask(new TdApi.LeaveChat(chatId));
+        }
+
+        @Override
+        public long sendVoice(long chatId, java.nio.file.Path file, int seconds) {
             TdApi.InputMessageVoiceNote content = new TdApi.InputMessageVoiceNote();
             content.voiceNote = new TdApi.InputFileLocal(file.toAbsolutePath().toString());
             content.duration = seconds;
@@ -274,7 +432,7 @@ public interface TelegramActions {
             TdApi.SendMessage request = new TdApi.SendMessage();
             request.chatId = chatId;
             request.inputMessageContent = content;
-            throttled().send(request);
+            return ask(request).id;
         }
 
         @Override
@@ -282,35 +440,61 @@ public interface TelegramActions {
             TdApi.Chat chat = ask(new TdApi.GetChat(chatId));
 
             TdApi.SetMessageSenderBlockList request = new TdApi.SetMessageSenderBlockList();
-            // в личке блокируют человека, а не чат: с типом чата запрос проходит,
-            // но никого не блокирует
-            request.senderId = chat.type instanceof TdApi.ChatTypePrivate priv
-                    ? new TdApi.MessageSenderUser(priv.userId)
-                    : new TdApi.MessageSenderChat(chatId);
+            request.senderId = blockTarget(chatId, chat);
             request.blockList = new TdApi.BlockListMain();
             ask(request);
 
-            // из группы и канала просто уходят
-            if (!(chat.type instanceof TdApi.ChatTypePrivate)) {
-                try {
-                    ask(new TdApi.LeaveChat(chatId));
-                } catch (RuntimeException e) {
-                    log.debug("Не удалось выйти из чата {}: {}", chatId, e.getMessage());
-                }
+            if (!shouldLeaveChat(chat)) {
+                return;
             }
+            // из группы и канала просто уходят
+            try {
+                ask(new TdApi.LeaveChat(chatId));
+            } catch (RuntimeException e) {
+                log.debug("Не удалось выйти из чата {}: {}", chatId, e.getMessage());
+            }
+        }
+
+        /**
+         * Кого ставить в блок-лист: в личке блокируют человека, а не чат —
+         * с идентификатором чата запрос проходит, но никого не блокирует.
+         */
+        static TdApi.MessageSender blockTarget(long chatId, TdApi.Chat chat) {
+            return chat.type instanceof TdApi.ChatTypePrivate priv
+                    ? new TdApi.MessageSenderUser(priv.userId)
+                    : new TdApi.MessageSenderChat(chatId);
+        }
+
+        /** Из приватного чата не выходят: там нечего покидать, остаётся только блок. */
+        static boolean shouldLeaveChat(TdApi.Chat chat) {
+            return !(chat.type instanceof TdApi.ChatTypePrivate);
         }
     }
 
 
-    /** Ничего не делает, только пишет в лог, что сделала бы. */
+    /**
+     * Читает молча, а на запись отказывает.
+     * <p>
+     * Молчание нужно ровно там, где иначе пострадал бы чужой глаз: чат не открыт,
+     * история не просмотрена, статус не поднят. Запись же молчать не может —
+     * ответ «отправлено, идентификатор 0» ход читает как настоящий успех, потом
+     * правит сообщение под нулём и считает себя написавшей.
+     */
     final class ReadOnly implements TelegramActions {
 
         private static final Logger log = LoggerFactory.getLogger(ReadOnly.class);
 
+        /**
+         * Отказ, а не видимость действия. Набор инструментов ловит его и отвечает
+         * «не получилось»; в журнале остаётся, чем именно пришлось поступиться.
+         */
+        private static RuntimeException refused(String what) {
+            return new IllegalStateException("Режим только чтения: действие запрещено — " + what);
+        }
+
         @Override
         public long sendMessage(long chatId, String text, Long replyToMessageId) {
-            log.info("[только чтение] в чат {} ушло бы: {}", chatId, text);
-            return 0;
+            throw refused("отправка сообщения в чат " + chatId);
         }
 
         @Override
@@ -324,6 +508,17 @@ public interface TelegramActions {
         }
 
         @Override
+        public void openStory(long storyPosterChatId, int storyId) {
+            log.info("[только чтение] историю {} чата {} не открываю — автор увидел бы просмотр",
+                    storyId, storyPosterChatId);
+        }
+
+        @Override
+        public void closeStory(long storyPosterChatId, int storyId) {
+            // история и не открывалась
+        }
+
+        @Override
         public void stopTyping(long chatId) {
             // индикатор и не показывался
         }
@@ -331,6 +526,19 @@ public interface TelegramActions {
         @Override
         public void markRead(long chatId, long[] messageIds) {
             log.info("[только чтение] {} сообщений в чате {} остаются непрочитанными", messageIds.length, chatId);
+        }
+
+        @Override
+        public void openContent(long chatId, long messageId) {
+            // галочку «прослушано» увидел бы автор — в безопасном режиме молчим
+            log.debug("[только чтение] содержимое сообщения {} в чате {} остаётся непрослушанным",
+                    messageId, chatId);
+        }
+
+        @Override
+        public void markUnread(long chatId) {
+            // чат и не становился прочитанным: в безопасном режиме его не открывают
+            log.info("[только чтение] чат {} остаётся непрочитанным сам", chatId);
         }
 
         @Override
@@ -345,47 +553,63 @@ public interface TelegramActions {
 
         @Override
         public void react(long chatId, long messageId, String emoji) {
-            log.info("[только чтение] на сообщение {} в чате {} ушла бы реакция {}", messageId, chatId, emoji);
+            throw refused("реакция на сообщение " + messageId);
         }
 
         @Override
-        public void forward(long toChatId, long fromChatId, long[] messageIds) {
-            log.info("[только чтение] {} сообщений переслалось бы в чат {}", messageIds.length, toChatId);
+        public int forward(long toChatId, long fromChatId, long[] messageIds) {
+            throw refused("пересылка " + messageIds.length + " сообщений");
         }
 
         @Override
         public void deleteMessage(long chatId, long messageId) {
-            log.info("[только чтение] сообщение {} в чате {} удалилось бы", messageId, chatId);
+            throw refused("удаление сообщения " + messageId);
         }
 
         @Override
         public void editText(long chatId, long messageId, String text, boolean isMedia) {
-            log.info("[только чтение] сообщение {} стало бы: {}", messageId, text);
+            throw refused("правка сообщения " + messageId);
         }
 
         @Override
-        public void sendSticker(long chatId, Telegram.StickerRef sticker, Long replyToMessageId) {
-            log.info("[только чтение] в чат {} ушёл бы стикер {}", chatId, sticker.emoji());
+        public long sendSticker(long chatId, Telegram.StickerRef sticker, Long replyToMessageId) {
+            throw refused("отправка стикера " + sticker.emoji());
         }
 
         @Override
         public void saveSticker(Telegram.StickerRef sticker) {
-            log.info("[только чтение] стикер {} сохранился бы в избранное", sticker.fileId());
+            throw refused("сохранение стикера " + sticker.fileId());
         }
 
         @Override
         public void saveContact(long userId, String firstName, String lastName) {
-            log.info("[только чтение] в контакты записался бы {} ({})", firstName, userId);
+            throw refused("запись контакта " + firstName + " (" + userId + ")");
         }
 
         @Override
-        public void sendVoice(long chatId, java.nio.file.Path file, int seconds) {
-            log.info("[только чтение] в чат {} ушло бы голосовое на {} с: {}", chatId, seconds, file);
+        public void joinChat(long chatId) {
+            throw refused("подписка на канал " + chatId);
         }
 
         @Override
-        public void sendPhoto(long chatId, java.nio.file.Path file, String caption) {
-            log.info("[только чтение] в чат {} ушло бы фото {} с подписью: {}", chatId, file, caption);
+        public void leaveChat(long chatId) {
+            throw refused("отписка от канала " + chatId);
+        }
+
+        @Override
+        public long sendVoice(long chatId, java.nio.file.Path file, int seconds) {
+            throw refused("отправка голосового на " + seconds + " с");
+        }
+
+        @Override
+        public long sendPhoto(long chatId, java.nio.file.Path file, String caption) {
+            throw refused("отправка снимка " + file.getFileName());
+        }
+
+        @Override
+        public long postStory(long chatId, java.nio.file.Path photo, String caption, int activePeriod,
+                              StoryAudience audience) {
+            throw refused("выкладывание истории из " + photo.getFileName());
         }
 
         @Override
@@ -400,7 +624,7 @@ public interface TelegramActions {
 
         @Override
         public void blockAndLeave(long chatId) {
-            log.info("[только чтение] чат {} заблокировался бы", chatId);
+            throw refused("блокировка чата " + chatId);
         }
     }
 }

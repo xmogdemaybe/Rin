@@ -80,6 +80,17 @@ public final class ImageGenerator {
     /** Не убирается ни при каких настройках. */
     private static final String HARD_NEGATIVE = "child, kid, teen, loli, shota";
 
+    /**
+     * Дефекты именно этого облика. Строка лежала в character_appearance.md и
+     * вместе с описанием уезжала в текстовую модель, а «child» и «loli» открывают
+     * в Google фильтр детской безопасности — он не снимается никакими
+     * настройками, и вместо ответа приходил пустой отказ. У картинок эти слова
+     * остаются, у текстовой модели их больше нет.
+     */
+    private static final String APPEARANCE_NEGATIVE = "chest harness, diagonal chest strap, extra belts, chains,"
+            + " excessive jewelry, leather jacket, sneakers, cat tail, oversized cat ears, wrong eyepatch side,"
+            + " wrong flower side, facial hair, neck speckles, glossy plastic skin";
+
     /** Длиннее — облик персонажа начинает плыть. */
     private static final int MAX_PROMPT_WORDS = 60;
 
@@ -87,6 +98,21 @@ public final class ImageGenerator {
     private static final int SHORTEN_ATTEMPTS = 2;
 
     private static final String BASE_NEGATIVE = "(text:2), (signature:2), watermark, deformed hands, extra fingers";
+
+    /**
+     * Связка тегов этого облика. Ранее лежала в character_appearance.md под
+     * заголовком «Prompt for stable diffusion» — и потому попадала в системный
+     * промпт текстовой модели: повторы возраста классификатор Google читает как
+     * попытку обхода ограничений и отсеивает весь запрос, вплоть до пустого
+     * `content_filter: PROHIBITED_CONTENT` на обычном вечернем диалоге. Теги
+     * нужны только инженеру картинок, сюда они и переехали.
+     */
+    private static final String LOOK_TAGS = "1girl, solo, adult, 18 years old, anime style, long messy charcoal"
+            + " black hair, layered bangs, curved ahoge, small dark cat ears in hair, white flower hair clip on"
+            + " left side, matte gray eyepatch over right eye, gray eye, pale skin, calm neutral expression, black"
+            + " leather choker with small silver front buckle, relaxed black matte jacket, black top, black"
+            + " pleated skirt, black tights, black loafers, small black shoulder bag, monochrome palette, soft"
+            + " muted lighting, selfie";
 
     private final HordeClient horde;
     private final LlmClient llm;
@@ -139,17 +165,31 @@ public final class ImageGenerator {
         if (!busy.compareAndSet(false, true)) {
             return false;
         }
-        Thread.ofVirtual().name("raine-camera").start(() -> {
+        Thread.ofVirtual().name("rin-camera").start(() -> {
             try {
                 onReady.accept(take(wish));
             } catch (RuntimeException e) {
                 log.warn("Снимок не получился: {}", e.getMessage());
-                onFailure.accept(e.getMessage());
+                onFailure.accept(failureFor(e));
             } finally {
                 busy.set(false);
             }
         });
         return true;
+    }
+
+    /**
+     * Чем неудача объясняется ей самой. Свои формулировки — отзыв о снимке и
+     * ответ очереди — уходят целиком: из них видно, что править. У ошибки без
+     * текста брать нечего, и «null» в уведомлении был бы не объяснением, а мусором.
+     * <p>
+     * Видно пакету: текст проверяют без очереди.
+     */
+    static String failureFor(Throwable failure) {
+        String message = failure.getMessage();
+        return message == null || message.isBlank()
+                ? "Съёмка оборвалась без внятной причины."
+                : message;
     }
 
     /** @return файл в галерее */
@@ -230,8 +270,7 @@ public final class ImageGenerator {
             toned = toned.replaceAll("(?i)" + java.util.regex.Pattern.quote(word), "");
         }
 
-        StringBuilder request = new StringBuilder("<character name=\"%s\">\n%s\n</character>\n\nDescription: %s"
-                .formatted(characterName, appearance, toned));
+        StringBuilder request = new StringBuilder(engineerRequest(appearance, toned));
         if (previous != null) {
             // правим прежнее задание, а не сочиняем заново: удачные находки сохраняются
             request.append("\n\nPrevious prompt:\nPOSITIVE: ").append(previous.positive())
@@ -266,7 +305,24 @@ public final class ImageGenerator {
                 positive += ", " + word;
             }
         }
-        return new Prompt(positive, join(BASE_NEGATIVE, negative, HARD_NEGATIVE));
+        return new Prompt(positive, lockedNegative(negative));
+    }
+
+    /**
+     * Запрос промпт-инженеру: облик словами, готовая связка тегов этого облика и
+     * пожелание. Теги уезжают только сюда — текстовая модель разговора их не видит.
+     */
+    String engineerRequest(String appearance, String toned) {
+        return ("<character name=\"%s\">\n%s\n</character>\n\nStanding prompt for this look: %s\n\nDescription: %s")
+                .formatted(characterName, appearance, LOOK_TAGS, toned);
+    }
+
+    /**
+     * Собирает итоговый запрет для генератора: что добавил инженер, плюс то,
+     * что дописывается независимо от его вкуса.
+     */
+    static String lockedNegative(String engineered) {
+        return join(BASE_NEGATIVE, engineered, APPEARANCE_NEGATIVE, HARD_NEGATIVE);
     }
 
     private String ask(List<Message> conversation) {

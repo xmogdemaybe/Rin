@@ -4,11 +4,14 @@ import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import org.slf4j.Logger;
@@ -60,35 +63,104 @@ public final class Settings {
      */
     public String get(String key, String fallback, String comment) {
         known.put(key, new Known(comment, fallback));
-        String env = System.getenv("RAINE_" + key.toUpperCase());
+        String env = System.getenv("RAINE_" + key.toUpperCase(Locale.ROOT));
         if (env != null && !env.isBlank()) {
             return env;
         }
         return props.getProperty(key, fallback);
     }
 
+    /**
+     * Настройка, значение которой по умолчанию берётся из другой настройки.
+     * В файл она не дописывается: значение чужой настройки может оказаться
+     * ключом, а ключ из переменной среды не должен переезжать в config.properties.
+     * Пустая строка в файле означает «как у настройки, от которой зависим».
+     */
+    public String inherit(String key, String fallback, String comment) {
+        known.put(key, new Known(comment, null));
+        String env = System.getenv("RAINE_" + key.toUpperCase(Locale.ROOT));
+        if (env != null && !env.isBlank()) {
+            return env;
+        }
+        String own = props.getProperty(key);
+        return own == null || own.isBlank() ? fallback : own;
+    }
+
     public int integer(String key, int fallback, String comment) {
-        return Integer.parseInt(number(key, String.valueOf(fallback), comment));
+        String raw = get(key, String.valueOf(fallback), comment);
+        try {
+            return Integer.parseInt(raw.strip());
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException(
+                    "Параметр '" + key + "' должен быть целым числом, а задано \"" + raw + "\"", e);
+        }
     }
 
     public long number(String key, long fallback, String comment) {
-        return Long.parseLong(number(key, String.valueOf(fallback), comment));
+        String raw = get(key, String.valueOf(fallback), comment);
+        try {
+            return Long.parseLong(raw.strip());
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException(
+                    "Параметр '" + key + "' должен быть целым числом, а задано \"" + raw + "\"", e);
+        }
     }
 
     public double fraction(String key, double fallback, String comment) {
-        return Double.parseDouble(number(key, String.valueOf(fallback), comment));
+        String raw = get(key, String.valueOf(fallback), comment);
+        double parsed;
+        try {
+            parsed = Double.parseDouble(raw.strip());
+        } catch (NumberFormatException e) {
+            throw new IllegalStateException(
+                    "Параметр '" + key + "' должен быть числом, а задано \"" + raw + "\"", e);
+        }
+        if (!Double.isFinite(parsed)) {
+            throw new IllegalStateException(
+                    "Параметр '" + key + "' должен быть конечным числом, а задано \"" + raw + "\"");
+        }
+        return parsed;
     }
 
     public boolean flag(String key, boolean fallback, String comment) {
-        return Boolean.parseBoolean(get(key, String.valueOf(fallback), comment));
+        String raw = get(key, String.valueOf(fallback), comment);
+        String trimmed = raw.strip();
+        if (trimmed.equalsIgnoreCase("true")) {
+            return true;
+        }
+        if (trimmed.equalsIgnoreCase("false")) {
+            return false;
+        }
+        throw new IllegalStateException(
+                "Параметр '" + key + "' должен быть true или false, а задано \"" + raw + "\"");
     }
 
     public Path path(String key, String fallback, String comment) {
-        return Path.of(get(key, fallback, comment));
+        String raw = get(key, fallback, comment);
+        if (raw == null || raw.isBlank()) {
+            throw new IllegalStateException(
+                    "Параметр '" + key + "' должен быть путём, а задано \"" + (raw == null ? "null" : raw) + "\"");
+        }
+        try {
+            return Path.of(raw.strip());
+        } catch (InvalidPathException e) {
+            throw new IllegalStateException(
+                    "Параметр '" + key + "' должен быть корректным путём, а задано \"" + raw + "\"", e);
+        }
     }
 
     public java.time.LocalTime time(String key, String fallback, String comment) {
-        return java.time.LocalTime.parse(get(key, fallback, comment));
+        String raw = get(key, fallback, comment);
+        if (raw == null) {
+            throw new IllegalStateException(
+                    "Параметр '" + key + "' должен быть временем в формате HH:MM, а задано \"null\"");
+        }
+        try {
+            return java.time.LocalTime.parse(raw.strip());
+        } catch (DateTimeParseException e) {
+            throw new IllegalStateException(
+                    "Параметр '" + key + "' должен быть временем в формате HH:MM, а задано \"" + raw + "\"", e);
+        }
     }
 
     /** Значение, без которого запускаться бессмысленно. */
@@ -97,21 +169,9 @@ public final class Settings {
         if (value == null || value.isBlank()) {
             throw new IllegalStateException(
                     "Не задан параметр '" + key + "' (" + comment + "). Добавь его в " + file
-                            + " или задай переменную RAINE_" + key.toUpperCase());
+                            + " или задай переменную RAINE_" + key.toUpperCase(Locale.ROOT));
         }
         return value;
-    }
-
-    /** Число, у которого пустая строка означает «как раньше». */
-    private String number(String key, String fallback, String comment) {
-        String value = get(key, fallback, comment);
-        try {
-            Double.parseDouble(value);
-            return value;
-        } catch (NumberFormatException e) {
-            throw new IllegalStateException(
-                    "Параметр '" + key + "' должен быть числом, а задано \"" + value + "\"");
-        }
     }
 
     /**

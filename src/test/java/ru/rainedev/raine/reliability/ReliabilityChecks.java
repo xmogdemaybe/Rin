@@ -148,7 +148,10 @@ public final class ReliabilityChecks {
         rest.night(new NightSleep(LocalTime.of(0, 0), LocalTime.of(0, 1), LocalTime.of(23, 58),
                 LocalTime.of(23, 59), Clock.fixed(Instant.parse("2026-07-22T01:00:00Z"), ZoneOffset.UTC), new Random(1)));
         rest.duringNight((d, wake) -> { rest.stop(); observed.set(wake.getAsBoolean()); });
-        rest.maybeRest(); check(observed.get(), "shutdown invisible to consolidation");
+        // первый заход в ночь тратится на прощание, сон начинается вторым
+        rest.maybeRest();
+        rest.maybeRest();
+        check(observed.get(), "shutdown invisible to consolidation");
     }
     public static void pendingAndAtomicFilesRemainReadable() throws Exception {
         Path dir = temporary(); Path file = dir.resolve("memory.md");
@@ -156,7 +159,7 @@ public final class ReliabilityChecks {
         check(Files.readString(file).equals("new"), "atomic replacement failed");
         check(Files.list(dir).count() == 1, "temporary files leaked");
         PendingConversations pending = new PendingConversations(dir.resolve("pending"));
-        for (int i = 0; i < 30; i++) pending.keep(List.of(Message.user("conversation " + i)));
+        for (int i = 0; i < 30; i++) pending.keep(List.of(Message.user("conversation " + i)), Origin.GENERAL);
         check(pending.waiting().size() == 30, "pending filenames collided");
         pending.keepFailure("notification", List.of(Message.user("actual context")), "offline");
         check(pending.waiting().size() == 30, "failed notification entered automatic replay");
@@ -171,8 +174,10 @@ public final class ReliabilityChecks {
         catch (IllegalStateException expected) { }
         f.respond = h -> answer("Достаточно длинная запись для дневника.", List.of(), 10);
         f.embed = s -> { throw new IllegalStateException("offline"); };
-        try { writer.saveStrict("test", List.of(Message.user("hello"))); throw new AssertionError("embedding failure reported success"); }
-        catch (IllegalStateException expected) { }
+        // сбой эмбеддинга не должен убивать весь пересказ: запись остаётся без вектора
+        try { writer.saveStrict("test", List.of(Message.user("hello"))); }
+        catch (IllegalStateException e) { throw new AssertionError("embedding failure must not kill the whole day", e); }
+        check(d.size() == 2, "vectorless summary entry not saved");
     }
     public static void reloadShowsRestartOnlyChanges() throws Exception {
         Path file = temporary().resolve("config.properties");
@@ -182,7 +187,9 @@ public final class ReliabilityChecks {
             Files.writeString(file, Files.readString(file).replace("llm_model=old", "llm_model=new").replace("sleep_consolidation=false", "sleep_consolidation=true"));
             Files.setLastModifiedTime(file, java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() + 2000));
             var checkOnce = LiveConfig.class.getDeclaredMethod("checkOnce"); checkOnce.setAccessible(true); checkOnce.invoke(live);
-            check(live.restartRequired().equals(List.of("llm")), "restart-only fields were not identified");
+            // зрение без своего имени берёт разговорное, поэтому смена llm_model
+            // трогает и его — оба блока требуют перезапуска
+            check(live.restartRequired().equals(List.of("vision", "llm")), "restart-only fields were not identified");
             check(live.current().sleepConsolidation(), "hot setting not picked up");
         }
     }
@@ -259,7 +266,7 @@ public final class ReliabilityChecks {
     }
     public static void pendingSaveFailureDoesNotReportSuccess() throws Exception {
         Path file = temporary().resolve("not-a-directory"); Files.writeString(file, "occupied");
-        try { new PendingConversations(file).keep(List.of(Message.user("original"))); throw new AssertionError("failed pending save reported success"); }
+        try { new PendingConversations(file).keep(List.of(Message.user("original")), Origin.GENERAL); throw new AssertionError("failed pending save reported success"); }
         catch (IllegalStateException expected) { }
     }
     public static void main(String[] args) throws Exception {

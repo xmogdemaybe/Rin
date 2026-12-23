@@ -12,4 +12,8 @@ public class LowQualityException extends RuntimeException {
     public LowQualityException(String reason) {
         super(reason);
     }
+
+    public LowQualityException(String reason, Throwable cause) {
+        super(reason, cause);
+    }
 }

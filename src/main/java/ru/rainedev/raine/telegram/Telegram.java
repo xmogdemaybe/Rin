@@ -9,6 +9,10 @@ import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import ru.rainedev.raine.core.Fatal;
+import ru.rainedev.raine.phone.ChatKind;
+import ru.rainedev.raine.phone.TelegramObject;
+import ru.rainedev.raine.phone.TmeLink;
 
 /**
  * Фасад над TDLib. Вызовы блокирующие: цикл живёт на виртуальном потоке,
@@ -21,20 +25,21 @@ public final class Telegram {
     private final SimpleTelegramClient client;
     private final long myId;
     private final String characterName;
-    private final Map<Long, String> nameCache = new ConcurrentHashMap<>();
+
+    /**
+     * Имена отправителей. Живут дольше, чем свойства чата: человек меняет имя
+     * редко, а спрашивать его на каждое сообщение — расточительство.
+     */
+    private final ShortLivedCache<Long, String> nameCache = new ShortLivedCache<>(NAME_CACHE_MILLIS);
+
+    private static final long NAME_CACHE_MILLIS = 10 * 60_000;
 
     /**
      * Свойства чата спрашиваются по нескольку раз на каждое сообщение: заглушён ли,
      * закреплён ли, можно ли с ним говорить. Каждый такой вопрос — обращение
      * к Telegram, а их число ограничено.
      */
-    private final Map<Long, Cached> chatCache = new ConcurrentHashMap<>();
-
-    private record Cached(TdApi.Chat chat, long at) {
-        boolean fresh() {
-            return System.currentTimeMillis() - at < CHAT_CACHE_MILLIS;
-        }
-    }
+    private final ShortLivedCache<Long, TdApi.Chat> chatCache = new ShortLivedCache<>(CHAT_CACHE_MILLIS);
 
     private static final long CHAT_CACHE_MILLIS = 15_000;
 
@@ -48,9 +53,18 @@ public final class Telegram {
     private static final long RECOGNITION_TICK = 500;
     private static final int RECOGNITION_TIMEOUT_TICKS = 60;
 
-    private Boolean premium;
+    /** Ставится один раз, но прочитать его обязан любой поток, открывший чат. */
+    private volatile Boolean premium;
 
     private final Throttle throttle = new Throttle();
+
+    /**
+     * Ограничитель один на весь аккаунт. У действий был свой: два независимых
+     * окна пропускали вдвое больше обращений, чем Telegram считает человеческими.
+     */
+    Throttle throttle() {
+        return throttle;
+    }
 
     /** Каждое обращение к Telegram проходит через ограничитель. */
     private SimpleTelegramClient throttled() {
@@ -68,9 +82,13 @@ public final class Telegram {
     }
 
     public Telegram(SimpleTelegramClient client, String characterName) {
+        this(client, characterName, client.getMeAsync().join().id);
+    }
+
+    Telegram(SimpleTelegramClient client, String characterName, long myId) {
         this.client = client;
         this.characterName = characterName;
-        this.myId = client.getMeAsync().join().id;
+        this.myId = myId;
     }
 
     public long myId() {
@@ -80,7 +98,7 @@ public final class Telegram {
     /** Свежие данные: непрочитанное и последнее сообщение меняются постоянно. */
     public TdApi.Chat chat(long chatId) {
         TdApi.Chat chat = ask(new TdApi.GetChat(chatId));
-        chatCache.put(chatId, new Cached(chat, System.currentTimeMillis()));
+        chatCache.put(chatId, chat);
         return chat;
     }
 
@@ -89,8 +107,7 @@ public final class Telegram {
      * пятнадцати секунд давности достаточно, а обращение экономится.
      */
     public TdApi.Chat chatCached(long chatId) {
-        Cached cached = chatCache.get(chatId);
-        return cached != null && cached.fresh() ? cached.chat() : chat(chatId);
+        return chatCache.get(chatId, this::chat);
     }
 
     /**
@@ -107,25 +124,28 @@ public final class Telegram {
         if (id == myId) {
             return "You (" + characterName + ")";
         }
-        return nameCache.computeIfAbsent(id, key -> {
+        String name = nameCache.get(id, key -> {
             try {
                 TdApi.User user = ask(new TdApi.GetUser(key));
-                String name = (user.firstName + " " + user.lastName).strip();
+                String full = (user.firstName + " " + user.lastName).strip();
                 String username = usernameOf(user);
                 if (!username.isEmpty()) {
-                    name = name.isEmpty() ? "@" + username : name + " (@" + username + ")";
+                    full = full.isEmpty() ? "@" + username : full + " (@" + username + ")";
                 }
                 // имя человек задаёт себе сам, значит там может оказаться что угодно
-                return ru.rainedev.raine.phone.ControlMarkers.sanitize(name);
+                return ru.rainedev.raine.phone.ControlMarkers.sanitize(full);
             } catch (RuntimeException userLookupFailed) {
                 try {
                     return ru.rainedev.raine.phone.ControlMarkers.sanitize(chat(key).title);
                 } catch (RuntimeException e) {
                     log.debug("Не удалось определить имя для id {}", key);
-                    return "";
+                    // пустоту не запоминаем: сбой связи на минуту оставил бы все
+                    // реплики этого человека без имени до самого перезапуска
+                    return null;
                 }
             }
         });
+        return name == null ? "" : name;
     }
 
     private static String usernameOf(TdApi.User user) {
@@ -146,8 +166,15 @@ public final class Telegram {
             if (page.messages == null || page.messages.length == 0) {
                 break;
             }
+            long last = page.messages[page.messages.length - 1].id;
+            // страница не сдвинулась — дальше листать некуда. Без этой остановки
+            // цикл крутился бы по одному месту и жёг лимит обращений, а за ним
+            // пришёл бы flood-wait или блокировка аккаунта
+            if (last == fromMessageId) {
+                break;
+            }
             collected.addAll(List.of(page.messages));
-            fromMessageId = page.messages[page.messages.length - 1].id;
+            fromMessageId = last;
         }
         List<TdApi.Message> ordered = new ArrayList<>(collected.subList(0, Math.min(collected.size(), limit)));
         ordered.sort((a, b) -> Long.compare(a.id, b.id));
@@ -207,7 +234,10 @@ public final class Telegram {
     }
 
     public Found searchChats(String query, int limit) {
-        String bare = query.startsWith("@") ? query.substring(1) : query;
+        // ссылка и @username — одно и то же имя объекта: точный поиск работает
+        // по имени, а не по адресу, и без этого моста ссылка не находила ничего
+        Optional<String> handle = TmeLink.username(query);
+        String bare = handle.orElseGet(() -> query.startsWith("@") ? query.substring(1) : query);
         List<TdApi.Chat> mine = new ArrayList<>();
         List<TdApi.Chat> elsewhere = new ArrayList<>();
 
@@ -230,7 +260,7 @@ public final class Telegram {
             }
         });
 
-        if (query.startsWith("@")) {
+        if (handle.isPresent() || query.startsWith("@")) {
             attempt("публичный чат", () -> {
                 TdApi.SearchPublicChat request = new TdApi.SearchPublicChat();
                 request.username = bare;
@@ -316,13 +346,89 @@ public final class Telegram {
     }
 
     /**
+     * Путь к файлу, если он уже лежит рядом. TDLib отвечает на это по своему
+     * индексу и ничего не качает, поэтому так можно спрашивать про сотни стикеров
+     * подряд: {@link #download} на том же списке выкачала бы их все.
+     */
+    public Optional<java.nio.file.Path> localPath(int fileId) {
+        try {
+            TdApi.GetFile request = new TdApi.GetFile();
+            request.fileId = fileId;
+            TdApi.File file = ask(request);
+            if (file.local == null || !file.local.isDownloadingCompleted
+                    || file.local.path == null || file.local.path.isEmpty()) {
+                return Optional.empty();
+            }
+            java.nio.file.Path path = java.nio.file.Path.of(file.local.path);
+            return java.nio.file.Files.exists(path) ? Optional.of(path) : Optional.empty();
+        } catch (RuntimeException e) {
+            log.debug("Не удалось узнать, скачан ли файл {}: {}", fileId, e.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * История в сообщение не вкладывается: в нём остаются только чат и номер,
+     * а содержимое, подпись и плашки спрашиваются по ним отдельно.
+     */
+    public Optional<TdApi.Story> story(long posterChatId, int storyId) {
+        try {
+            TdApi.GetStory request = new TdApi.GetStory();
+            request.storyPosterChatId = posterChatId;
+            request.storyId = storyId;
+            return Optional.ofNullable(ask(request));
+        } catch (RuntimeException e) {
+            log.debug("Историю {} чата {} не удалось получить: {}", storyId, posterChatId, e.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    /**
+     * Чат с собой. История в Telegram принадлежит чату, а не человеку, поэтому
+     * свою выкладывают именно туда: номер пользователя для этого не годится.
+     */
+    public long myChatId() {
+        try {
+            return privateChat(myId).id;
+        } catch (RuntimeException e) {
+            log.debug("Чат с собой недоступен: {}", e.getMessage());
+            return 0;
+        }
+    }
+
+    /**
+     * Можно ли выложить историю. Telegram отвечает причиной, а не просто «нет»:
+     * премиум, бусты канала и предел активных историй — разные случаи, и ждать
+     * в одном из них бессмысленно.
+     */
+    public Optional<TdApi.CanPostStoryResult> canPostStory(long chatId) {
+        try {
+            return Optional.ofNullable(ask(new TdApi.CanPostStory(chatId)));
+        } catch (RuntimeException e) {
+            log.debug("Не удалось узнать, можно ли выкладывать историю в чат {}: {}", chatId, e.getMessage());
+            return Optional.empty();
+        }
+    }
+
+    /**
      * Распознаёт речь силами Telegram Premium — без внешних сервисов и оплаты
-     * за минуты. Результат приходит не сразу, поэтому ждём его опросом.
+     * за минуты. Результат приходит не сразу, поэтому ждём его опросом: отказ
+     * распознавателя — состояние терминальное, и ждать его текста бессмысленно,
+     * а оборванный промежуточный кусок отдаём, когда время вышло: начало
+     * честнее молчания.
+     * <p>
+     * Состояние сообщения спрашивается свежим, а не из кэша: оно меняется как раз
+     * в те секунды, пока мы ждём.
      */
     public Optional<String> recognizeSpeech(long chatId, long messageId) {
-        Optional<String> cached = message(chatId, messageId).flatMap(Telegram::transcriptOf);
-        if (cached.isPresent()) {
-            return cached;
+        Wait first = freshMessage(chatId, messageId).map(Wait::of).orElse(Wait.NOTHING);
+        if (first.heard().isPresent()) {
+            return first.heard();
+        }
+        if (first.givenUp()) {
+            // отказ лежит в самом сообщении и из него не исчезнет: запускать
+            // распознавание заново — значит всякий раз терять на него полчаса
+            return Optional.empty();
         }
         if (!isPremium()) {
             return Optional.empty();
@@ -337,6 +443,7 @@ public final class Telegram {
             return Optional.empty();
         }
 
+        String promised = "";
         for (int waited = 0; waited < RECOGNITION_TIMEOUT_TICKS; waited++) {
             try {
                 Thread.sleep(RECOGNITION_TICK);
@@ -344,10 +451,21 @@ public final class Telegram {
                 Thread.currentThread().interrupt();
                 return Optional.empty();
             }
-            Optional<String> ready = message(chatId, messageId).flatMap(Telegram::transcriptOf);
-            if (ready.isPresent()) {
-                return ready;
+            Wait wait = freshMessage(chatId, messageId).map(Wait::of).orElse(Wait.NOTHING);
+            if (wait.heard().isPresent()) {
+                return wait.heard();
             }
+            if (wait.givenUp()) {
+                log.debug("Telegram отказался распознавать речь в сообщении {}", messageId);
+                return Optional.empty();
+            }
+            if (!wait.promised().isBlank()) {
+                promised = wait.promised();
+            }
+        }
+        if (!promised.isBlank()) {
+            log.debug("Распознавание речи в сообщении {} не успело, беру начало", messageId);
+            return Optional.of(promised);
         }
         log.debug("Распознавание речи не успело за отведённое время");
         return Optional.empty();
@@ -368,16 +486,32 @@ public final class Telegram {
         return premium;
     }
 
-    private static Optional<String> transcriptOf(TdApi.Message message) {
-        TdApi.SpeechRecognitionResult result = switch (message.content) {
-            case TdApi.MessageVoiceNote voice -> voice.voiceNote.speechRecognitionResult;
-            case TdApi.MessageVideoNote video -> video.videoNote.speechRecognitionResult;
-            case null, default -> null;
-        };
-        if (result instanceof TdApi.SpeechRecognitionResultText text && !text.text.isBlank()) {
-            return Optional.of(text.text);
+    /**
+     * Очередной виток ожидания расшифровки: что уже расслышано, что обещано
+     * промежуточным состоянием и есть ли смысл ждать дальше.
+     * <p>
+     * Видно пакету: разбирать состояние учат без Telegram и без таймера.
+     */
+    record Wait(Optional<String> heard, String promised, boolean givenUp) {
+
+        /** Ни расслышанного, ни отказа: сообщение ещё не ответило, ждём дальше. */
+        static final Wait NOTHING = new Wait(Optional.empty(), "", false);
+
+        static Wait of(TdApi.Message message) {
+            TdApi.SpeechRecognitionResult result = switch (message.content) {
+                case TdApi.MessageVoiceNote voice -> voice.voiceNote.speechRecognitionResult;
+                case TdApi.MessageVideoNote video -> video.videoNote.speechRecognitionResult;
+                case null, default -> null;
+            };
+            return switch (result) {
+                case TdApi.SpeechRecognitionResultText text when !text.text.isBlank() ->
+                        new Wait(Optional.of(text.text.strip()), "", false);
+                case TdApi.SpeechRecognitionResultPending pending -> new Wait(Optional.empty(),
+                        pending.partialText == null ? "" : pending.partialText.strip(), false);
+                case TdApi.SpeechRecognitionResultError ignored -> new Wait(Optional.empty(), "", true);
+                case null, default -> NOTHING;
+            };
         }
-        return Optional.empty();
     }
 
     /** Полная аватарка чата — та, что открывается по нажатию, а не миниатюра. */
@@ -443,6 +577,9 @@ public final class Telegram {
         try {
             return ask(new TdApi.GetUser(userId)).isContact;
         } catch (RuntimeException e) {
+            // обычный сбой здесь значит «не контакт», но замороженный аккаунт
+            // нельзя выдавать за отказ от знакомства
+            Fatal.check(e);
             return false;
         }
     }
@@ -459,7 +596,7 @@ public final class Telegram {
         request.sharePhoneNumber = false;   // свой номер не раздаём
         ask(request);
 
-        nameCache.remove(userId);
+        nameCache.forget(userId);
     }
 
     public List<TdApi.User> contacts(int limit) {
@@ -590,6 +727,9 @@ public final class Telegram {
 
     private final Map<Long, StickerRef> stickerFiles = new ConcurrentHashMap<>();
 
+    /** Номера паков, уже переведённые в короткие имена. */
+    private final Map<Long, String> packNames = new ConcurrentHashMap<>();
+
     public void rememberSticker(TdApi.Sticker sticker) {
         if (sticker == null || sticker.sticker == null) {
             return;
@@ -621,11 +761,50 @@ public final class Telegram {
             for (TdApi.Sticker sticker : set.stickers) {
                 rememberSticker(sticker);
             }
+            // память об имени наполняется бесплатно: тот, кто открыл пак, уже
+            // знает, как зовётся каждый его стикер
+            packNames.put(set.id, set.name == null ? "" : set.name);
             return Optional.of(set);
         } catch (RuntimeException e) {
             log.debug("Пак {} не нашёлся: {}", name, e.getMessage());
             return Optional.empty();
         }
+    }
+
+    /** Короткое имя пака по его номеру — то, чем зовут {@code sticker_pack}. */
+    public String packName(long setId) {
+        return packName(packNames, setId, id -> {
+            TdApi.GetStickerSet request = new TdApi.GetStickerSet();
+            request.setId = id;
+            String name = ask(request).name;
+            return Optional.of(name == null ? "" : name);
+        });
+    }
+
+    /**
+     * Имя пака по его номеру — то, чем открывают {@code sticker_pack}.
+     * <p>
+     * Пустой результат тоже попадает в память: стикер из удалённого или чужого
+     * пака прилетает в историю снова и снова, а повторять один и тот же вопрос
+     * Telegram ни к чему.
+     */
+    static String packName(Map<Long, String> memo, long setId,
+                           java.util.function.Function<Long, Optional<String>> ask) {
+        if (setId == 0) {
+            return "";   // стикер без пака: спрашивать не о чем
+        }
+        String known = memo.get(setId);
+        if (known != null) {
+            return known;
+        }
+        String found = "";
+        try {
+            found = ask.apply(setId).orElse("");
+        } catch (RuntimeException e) {
+            log.debug("Пак {} не отозвался: {}", setId, e.getMessage());
+        }
+        memo.put(setId, found);
+        return found;
     }
 
     /**
@@ -644,7 +823,13 @@ public final class Telegram {
         try {
             TdApi.GetInstalledStickerSets request = new TdApi.GetInstalledStickerSets();
             request.stickerType = new TdApi.StickerTypeRegular();
-            return List.of(ask(request).sets);
+            List<TdApi.StickerSetInfo> sets = List.of(ask(request).sets);
+            // имена установленных паков известны из этого же ответа: пока они
+            // в памяти, стикер из любого из них не стоит ни одного запроса
+            for (TdApi.StickerSetInfo set : sets) {
+                packNames.put(set.id, set.name == null ? "" : set.name);
+            }
+            return sets;
         } catch (RuntimeException e) {
             log.debug("Установленные паки недоступны: {}", e.getMessage());
             return List.of();
@@ -701,16 +886,67 @@ public final class Telegram {
      */
     private final Map<Long, java.util.concurrent.CompletableFuture<Long>> pendingSends = new ConcurrentHashMap<>();
 
+    /** Больше половины тысячи неподтверждённых отправок не бывает; это потолок на случай сбоя. */
+    private static final int PENDING_SENDS_CAP = 500;
+
+    private record SentMessage(long chatId, long messageId) {}
+
+    private static final int SENT_MESSAGES_CAP = 512;
+
+    private final java.util.LinkedHashSet<SentMessage> sentMessages = new java.util.LinkedHashSet<>();
+
+    public void rememberSent(long chatId, long messageId) {
+        if (chatId == 0 || messageId == 0) {
+            return;
+        }
+        SentMessage entry = new SentMessage(chatId, messageId);
+        synchronized (sentMessages) {
+            sentMessages.remove(entry);
+            sentMessages.add(entry);
+            while (sentMessages.size() > SENT_MESSAGES_CAP) {
+                var it = sentMessages.iterator();
+                it.next();
+                it.remove();
+            }
+        }
+    }
+
+    public boolean wasSentByMe(long chatId, long messageId) {
+        if (chatId == 0 || messageId == 0) {
+            return false;
+        }
+        synchronized (sentMessages) {
+            return sentMessages.contains(new SentMessage(chatId, messageId));
+        }
+    }
+
     public void onSendSucceeded(long temporaryId, long finalId) {
-        pendingSends.computeIfAbsent(temporaryId, id -> new java.util.concurrent.CompletableFuture<>())
-                .complete(finalId);
+        note(temporaryId, finalId);
+    }
+
+    public void onSendSucceeded(long chatId, long temporaryId, long finalId) {
+        rememberSent(chatId, temporaryId);
+        rememberSent(chatId, finalId);
+        note(temporaryId, finalId);
     }
 
     /** Отправка не удалась — знать об этом важнее, чем молча идти дальше. */
     public void onSendFailed(long temporaryId, String reason) {
-        log.warn("Сообщение не отправилось: {}", reason);
+        log.warn("Сообщение не отправилось: {}", ru.rainedev.raine.core.ErrorNote.of(reason));
+        note(temporaryId, 0L);
+    }
+
+    /**
+     * Подтверждение приходит и тогда, когда настоящий номер никому не нужен, —
+     * запись тогда создаётся здесь и никем не забирается. Без чистки за неделю
+     * такая колода росла бы по числу отправленных сообщений.
+     */
+    private void note(long temporaryId, long finalId) {
         pendingSends.computeIfAbsent(temporaryId, id -> new java.util.concurrent.CompletableFuture<>())
-                .complete(0L);
+                .complete(finalId);
+        if (pendingSends.size() > PENDING_SENDS_CAP) {
+            pendingSends.entrySet().removeIf(entry -> entry.getValue().isDone());
+        }
     }
 
     /**
@@ -739,18 +975,146 @@ public final class Telegram {
     private static final int SEND_CONFIRMATION_SECONDS = 5;
 
     public Optional<TdApi.Message> message(long chatId, long messageId) {
-        return messageCache.optional(chatId + ":" + messageId, key -> {
-            try {
-                return Optional.ofNullable(ask(new TdApi.GetMessage(chatId, messageId)));
-            } catch (RuntimeException e) {
-                return Optional.empty();
-            }
-        });
+        return messageCache.optional(messageKey(chatId, messageId), key -> askMessage(chatId, messageId));
+    }
+
+    /**
+     * Тот же вопрос, но мимо срока жизни кэша. Нужно опросу, который ждёт, пока
+     * состояние сообщения изменится: недавний снимок здесь не экономия, а задержка
+     * на весь срок — Telegram уже ответил, а она всё ещё видит прошлый ответ.
+     */
+    private Optional<TdApi.Message> freshMessage(long chatId, long messageId) {
+        return messageCache.refresh(messageKey(chatId, messageId), key -> askMessage(chatId, messageId));
+    }
+
+    private Optional<TdApi.Message> askMessage(long chatId, long messageId) {
+        try {
+            return Optional.ofNullable(ask(new TdApi.GetMessage(chatId, messageId)));
+        } catch (RuntimeException e) {
+            // «сообщения нет» — обычный ответ; замороженный аккаунт — нет
+            Fatal.check(e);
+            return Optional.empty();
+        }
+    }
+
+    private static String messageKey(long chatId, long messageId) {
+        return chatId + ":" + messageId;
     }
 
     /** Текст правили или сообщение удалили — прежний ответ больше не верен. */
     public void forgetMessage(long chatId, long messageId) {
-        messageCache.forget(chatId + ":" + messageId);
+        messageCache.forget(messageKey(chatId, messageId));
+    }
+
+    /**
+     * Пост по ссылке так, как понимает её Telegram: и публичную «t.me/durov/123»,
+     * и «t.me/c/…», куда у этого аккаунта есть доступ. Спрашиваем один раз на
+     * адрес — остальное держит {@link TmeLinks}.
+     */
+    public Optional<TdApi.MessageLinkInfo> linkInfo(String url) {
+        try {
+            return Optional.ofNullable(ask(new TdApi.GetMessageLinkInfo(url)));
+        } catch (RuntimeException e) {
+            // битый адрес или закрытый чат — обычный ответ; замороженный аккаунт — нет
+            Fatal.check(e);
+            return Optional.empty();
+        }
+    }
+
+    /** Сколько последних постов канала показывать за ссылкой на сам канал. */
+    private static final int OBJECT_POSTS = 3;
+
+    /**
+     * Подписана ли она на канал. Статус берётся из локальной базы TDLib
+     * ({@code Supergroup.status}), а не сетевым запросом: он всегда свежий и
+     * ничего не стоит. Участником считается не только Member, но и администратор,
+     * создатель и ограниченный с isMember — иначе свой же канал с админкой
+     * выглядел бы чужим, и уведомления о его постах отсекались бы.
+     */
+    public boolean isChannelMember(long chatId) {
+        try {
+            TdApi.Chat chat = chatCached(chatId);
+            if (!(chat.type instanceof TdApi.ChatTypeSupergroup supergroup) || !supergroup.isChannel) {
+                return false;
+            }
+            TdApi.ChatMemberStatus status = ask(new TdApi.GetSupergroup(supergroup.supergroupId)).status;
+            return isMemberStatus(status);
+        } catch (RuntimeException e) {
+            // статус не прочитался — считаем, что не подписана: лишний поток
+            // уведомлений хуже, чем один пропущенный пост
+            log.debug("Статус канала {} не получен: {}", chatId, e.getMessage());
+            return false;
+        }
+    }
+
+    /**
+     * Кто считается участником: не только Member, но и администратор, создатель
+     * и ограниченный с isMember. Иначе свой же канал с админкой выглядел бы
+     * чужим, и уведомления о его постах отсекались бы.
+     */
+    static boolean isMemberStatus(TdApi.ChatMemberStatus status) {
+        return switch (status) {
+            case TdApi.ChatMemberStatusMember ignored -> true;
+            case TdApi.ChatMemberStatusAdministrator ignored -> true;
+            case TdApi.ChatMemberStatusCreator ignored -> true;
+            case TdApi.ChatMemberStatusRestricted restricted -> restricted.isMember;
+            case null, default -> false;
+        };
+    }
+
+    public boolean canPostInChannel(long chatId) {
+        try {
+            TdApi.Chat chat = chatCached(chatId);
+            if (!(chat.type instanceof TdApi.ChatTypeSupergroup supergroup) || !supergroup.isChannel) {
+                return false;
+            }
+            TdApi.ChatMemberStatus status = ask(new TdApi.GetSupergroup(supergroup.supergroupId)).status;
+            return canPostStatus(status);
+        } catch (RuntimeException e) {
+            log.debug("Права публикации в канале {} не получены: {}", chatId, e.getMessage());
+            return false;
+        }
+    }
+
+    static boolean canPostStatus(TdApi.ChatMemberStatus status) {
+        return switch (status) {
+            case TdApi.ChatMemberStatusCreator creator -> creator.isMember;
+            case TdApi.ChatMemberStatusAdministrator admin -> admin.rights != null && admin.rights.canPostMessages;
+            case null, default -> false;
+        };
+    }
+
+    /**
+     * Объект за именем: канал, человек или группа. Ссылка «t.me/имя» не говорит,
+     * кто там, поэтому спрашиваем Telegram и отдаём готовым — номер чата, тип,
+     * описание, а у канала последние посты. У человека заодно личный канал из
+     * профиля: именно он стоит в био, и раньше открыть его было нечем.
+     */
+    public Optional<TelegramObject> publicObject(String username) {
+        try {
+            TdApi.SearchPublicChat request = new TdApi.SearchPublicChat();
+            request.username = username;
+            TdApi.Chat chat = ask(request);
+            String bio = "";
+            long personalChatId = 0;
+            List<TdApi.Message> posts = List.of();
+            if (chat.type instanceof TdApi.ChatTypePrivate priv) {
+                TdApi.UserFullInfo info = ask(new TdApi.GetUserFullInfo(priv.userId));
+                bio = info.bio == null ? "" : info.bio.text;
+                personalChatId = info.personalChatId;
+            } else if (chat.type instanceof TdApi.ChatTypeSupergroup supergroup) {
+                String description = ask(new TdApi.GetSupergroupFullInfo(supergroup.supergroupId)).description;
+                bio = description == null ? "" : description;
+                if (supergroup.isChannel) {
+                    posts = history(chat.id, OBJECT_POSTS);
+                }
+            }
+            return Optional.of(new TelegramObject(chat, bio, personalChatId, posts));
+        } catch (RuntimeException e) {
+            // закрытый или несуществующий объект — обычный ответ, а не поломка
+            Fatal.check(e);
+            return Optional.empty();
+        }
     }
 
     public void typing(long chatId) {

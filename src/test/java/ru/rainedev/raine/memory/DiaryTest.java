@@ -3,12 +3,16 @@ package ru.rainedev.raine.memory;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -50,15 +54,16 @@ class DiaryTest {
     }
 
     @Test
-    void takenEntryDisappearsFromResults(@TempDir Path dir) throws IOException {
-        // иначе одна и та же запись всплывала бы в контексте снова и снова
+    void usedEntryStaysSearchable(@TempDir Path dir) throws IOException {
+        // припомнить запись — не значит её потерять: от повторов в одном
+        // разговоре бережёт вызывающий, а дневник остаётся дневником
         writeEntry(dir, "1000", "поездка на Байкал", new double[] {1, 0, 0});
         Diary diary = new Diary(dir);
 
-        diary.take(diary.query(new double[] {1, 0, 0}).getFirst());
+        diary.use(diary.query(new double[] {1, 0, 0}).getFirst());
 
-        assertTrue(diary.query(new double[] {1, 0, 0}).isEmpty());
-        assertTrue(Files.exists(dir.resolve("1000.md")), "с диска запись при этом не исчезает");
+        assertEquals(1, diary.query(new double[] {1, 0, 0}).size(), "запись осталась в выдаче");
+        assertTrue(Files.exists(dir.resolve("1000.md")));
     }
 
     @Test
@@ -66,7 +71,7 @@ class DiaryTest {
         writeEntry(dir, "1000", "поездка на Байкал", new double[] {1, 0, 0});
         Diary diary = new Diary(dir);
 
-        DiaryEntry used = diary.take(diary.query(new double[] {1, 0, 0}).getFirst());
+        DiaryEntry used = diary.use(diary.query(new double[] {1, 0, 0}).getFirst());
 
         assertEquals(1, used.metadata().usageCount());
         assertTrue(used.metadata().score() > 0, "запись пришлась к месту — оценка должна вырасти");
@@ -81,7 +86,7 @@ class DiaryTest {
         writeEntry(dir, "1000", "не в тему", new double[] {1, 0, 0});
         Diary diary = new Diary(dir);
 
-        DiaryEntry used = diary.take(new Diary.Match(diary.query(new double[] {1, 0, 0}).getFirst().entry(), 0.1));
+        DiaryEntry used = diary.use(new Diary.Match(diary.query(new double[] {1, 0, 0}).getFirst().entry(), 0.1));
 
         assertTrue(used.metadata().score() < 0, "притянутая за уши запись должна терять в оценке");
     }
@@ -95,6 +100,49 @@ class DiaryTest {
         Diary reopened = new Diary(dir);
         assertEquals(1, reopened.size());
         assertEquals("сегодня был долгий вечер", reopened.query(new double[] {0, 0, 1}).getFirst().entry().body());
+    }
+
+    @Test
+    void theSourceLabelSurvivesARestart(@TempDir Path dir) throws IOException {
+        Diary diary = new Diary(dir);
+
+        DiaryEntry saved = diary.save("владелец рассказал про своё", new double[] {1, 0, 0}, 0, List.of(),
+                new Origin(777, Source.OWNER_DM));
+
+        assertTrue(Files.readString(dir.resolve(saved.id() + ".md")).contains("\"source\":\"owner_dm\""),
+                "метка обязана лежать в файле записи, а не только в памяти процесса");
+        assertTrue(Files.readString(dir.resolve(saved.id() + ".md")).contains("\"source_chat\":777"),
+                "и разговор, из которого она взялась, тоже обязан лежать в файле");
+        assertEquals(new Origin(777, Source.OWNER_DM),
+                new Diary(dir).query(new double[] {1, 0, 0}).getFirst().entry().origin(),
+                "после перезапуска запись остаётся помеченной");
+    }
+
+    @Test
+    void anEntryWrittenBeforeTheLabelIsGeneral(@TempDir Path dir) throws IOException {
+        // переносить сотни накопленных файлов ради одного поля никто не будет,
+        // а общее и так можно показать кому угодно
+        writeEntry(dir, "1000", "запись из прошлого", new double[] {1, 0, 0});
+
+        assertEquals(Source.GENERAL,
+                new Diary(dir).query(new double[] {1, 0, 0}).getFirst().entry().metadata().source());
+        assertEquals(0,
+                new Diary(dir).query(new double[] {1, 0, 0}).getFirst().entry().metadata().sourceChat(),
+                "и номер разговора у старой записи брать неоткуда — ноль");
+    }
+
+    @Test
+    void usingAnEntryDoesNotLoseItsLabel(@TempDir Path dir) {
+        Diary diary = new Diary(dir);
+        diary.save("рассказала в чужой личке", new double[] {1, 0, 0}, 0, List.of(),
+                new Origin(888, Source.PRIVATE_DM));
+
+        Diary reloaded = new Diary(dir);
+        reloaded.use(reloaded.query(new double[] {1, 0, 0}).getFirst());
+
+        assertEquals(new Origin(888, Source.PRIVATE_DM),
+                new Diary(dir).query(new double[] {1, 0, 0}).getFirst().entry().origin(),
+                "начисление опыта переписывает файл — метка вместе с разговором теряться не должна");
     }
 
     @Test
@@ -131,6 +179,38 @@ class DiaryTest {
 
         assertEquals(1.0, matches.getFirst().relatedness(), 1e-9);
         assertTrue(Files.readString(dir.resolve("1000.md")).contains("1.0"), "вектор должен сохраниться");
+    }
+
+    @Test
+    void slowSearchDoesNotStopSaving(@TempDir Path dir) throws Exception {
+        // досчёт вектора — это сеть: пока поиск держал общий замок, сохранение
+        // ждало целого таймаута эндпоинта и вся память стояла вместе с ним
+        Files.writeString(dir.resolve("1000.md"), """
+                ---
+                {"score":0,"confidence":0,"lastUsed":"never","usageCount":0,"embedding":[]}
+                ---
+
+                запись без вектора""");
+        Diary diary = new Diary(dir);
+        CountDownLatch searching = new CountDownLatch(1);
+        CountDownLatch letGo = new CountDownLatch(1);
+        diary.embedder(text -> {
+            searching.countDown();
+            try {
+                letGo.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            return new double[] {1, 0, 0};
+        });
+        Thread searcher = Thread.ofVirtual().start(() -> diary.query(new double[] {1, 0, 0}));
+        assertTrue(searching.await(5, TimeUnit.SECONDS), "поиск дошёл до счётчика вектора");
+
+        assertTimeoutPreemptively(Duration.ofSeconds(2), () -> diary.save("новая запись", new double[] {0, 1, 0}));
+
+        letGo.countDown();
+        searcher.join(Duration.ofSeconds(5));
+        assertEquals(2, diary.size(), "пока искали, запись сохранилась");
     }
 
     @Test

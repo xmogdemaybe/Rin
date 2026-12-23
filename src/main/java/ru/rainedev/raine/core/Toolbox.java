@@ -9,6 +9,8 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import ru.rainedev.raine.llm.ToolCall;
 
 /**
@@ -23,18 +25,62 @@ public final class Toolbox {
     /** Ими модель завершает ход: «мне больше нечего делать». */
     public static final Set<String> FINISHING = Set.of("wait", "pause");
 
+    /**
+     * Действия, после которых хода просто нет: чат закрыт или заблокирован,
+     * и продолжать не с кем. В {@link #FINISHING} их ставить нельзя — там
+     * молчание, а это человек заметит как поступок.
+     */
+    public static final Set<String> TERMINAL = Set.of("remove_and_ban_chat");
+
+    private static final Logger log = LoggerFactory.getLogger(Toolbox.class);
+
     private static final ObjectMapper MAPPER = new ObjectMapper();
+
+    /**
+     * Чем модель заменяет текст чужой ошибки: Telegram отвечает подробностями,
+     * в которых бывает всё про аккаунт — номер, имя сессии, чужие идентификаторы.
+     * Для решения ей довольно знать, что не вышло; подробности остаются в журнале.
+     */
+    static final String NOTHING_WORKED = "Не получилось. Попробуй позже или выбери другой путь.";
+
+    public record StepResult(List<ru.rainedev.raine.llm.Message> results, String visibleAction,
+                             boolean replyDelivered) {
+
+        public StepResult {
+            results = List.copyOf(results);
+            visibleAction = visibleAction == null ? "" : visibleAction;
+        }
+    }
 
     public static final class PartialFailure extends LowQualityException {
         private final List<ru.rainedev.raine.llm.Message> results;
+        private final int executedCount;
+        private final String visibleAction;
+        private final boolean replyDelivered;
         public PartialFailure(String reason, List<ru.rainedev.raine.llm.Message> results) {
-            super(reason);
+            this(reason, results, results.size());
+        }
+        public PartialFailure(String reason, List<ru.rainedev.raine.llm.Message> results, int executedCount) {
+            this(reason, null, results, executedCount, "", false);
+        }
+        public PartialFailure(String reason, Throwable cause, List<ru.rainedev.raine.llm.Message> results,
+                              int executedCount, String visibleAction, boolean replyDelivered) {
+            super(reason, cause);
             this.results = List.copyOf(results);
+            this.executedCount = executedCount;
+            this.visibleAction = visibleAction == null ? "" : visibleAction;
+            this.replyDelivered = replyDelivered;
         }
         public List<ru.rainedev.raine.llm.Message> results() { return results; }
+        public int executedCount() { return executedCount; }
+        public String visibleAction() { return visibleAction; }
+        public boolean replyDelivered() { return replyDelivered; }
     }
 
     private final Map<String, Tool> tools = new LinkedHashMap<>();
+
+    /** Действия разрешены по умолчанию: снимает их только явная настройка владельца. */
+    private boolean actionsAllowed = true;
 
     public Toolbox(Tool... initial) {
         for (Tool tool : initial) {
@@ -42,38 +88,81 @@ public final class Toolbox {
         }
     }
 
-    public Toolbox add(Tool tool) {
-        tools.put(tool.name(), tool);
+    /**
+     * @param allowed ложь выкидывает из набора всё, что меняет Telegram. Право
+     *                можно включить в любой момент: уже положенные действия уходят
+     *                вместе с ним, иначе порядок вызовов решал бы, что видит модель
+     */
+    public Toolbox actionsAllowed(boolean allowed) {
+        synchronized (tools) {
+            actionsAllowed = allowed;
+            if (!allowed) {
+                tools.entrySet().removeIf(entry -> entry.getValue().mutates());
+            }
+        }
         return this;
     }
 
+    public boolean allowsActions() {
+        synchronized (tools) {
+            return actionsAllowed;
+        }
+    }
+
+    public Toolbox add(Tool tool) {
+        synchronized (tools) {
+            if (tool.mutates() && !actionsAllowed) {
+                log.debug("Инструмент {} не предлагаю: режим только чтения", tool.name());
+                return this;
+            }
+            tools.put(tool.name(), tool);
+        }
+        return this;
+    }
+
+    /** Инструмент выключается настройкой на ходу: снять, не трогая остальных. */
+    public boolean remove(String name) {
+        synchronized (tools) {
+            return tools.remove(name) != null;
+        }
+    }
+
     public boolean isEmpty() {
-        return tools.isEmpty();
+        synchronized (tools) {
+            return tools.isEmpty();
+        }
     }
 
     public Set<String> names() {
-        return tools.keySet();
+        synchronized (tools) {
+            return Set.copyOf(tools.keySet());
+        }
     }
 
+    /** Снимок набора: тумблеры меняются на ходу, чужой шаг не должен этого заметить. */
     public java.util.Collection<Tool> all() {
-        return tools.values();
+        synchronized (tools) {
+            return List.copyOf(tools.values());
+        }
     }
 
     public ArrayNode asJson() {
         ArrayNode array = JsonNodeFactory.instance.arrayNode();
-        tools.values().forEach(tool -> array.add(tool.asJson()));
+        for (Tool tool : all()) {
+            array.add(tool.asJson());
+        }
         return array;
     }
 
     /**
      * Выполняет вызовы по порядку и возвращает ответы для контекста.
      * <p>
-     * Технические ошибки не роняют ход: текст ошибки отдаётся модели, и она
-     * решает, что делать дальше. {@link LowQualityException} пробрасывается —
+     * Технические ошибки не роняют ход: модель видит, что не вышло, и решает,
+     * что делать дальше. {@link LowQualityException} пробрасывается —
      * его обрабатывает цикл.
      */
     public List<ru.rainedev.raine.llm.Message> invoke(List<ToolCall> calls) {
-        return invoke(calls, this::add);
+        return invokeStep(calls, this::add).results();
     }
 
     /**
@@ -84,14 +173,27 @@ public final class Toolbox {
      *                 прежнего чата и сообщение уйдёт не туда
      */
     public List<ru.rainedev.raine.llm.Message> invoke(List<ToolCall> calls, java.util.function.Consumer<Tool> appeared) {
+        return invokeStep(calls, appeared).results();
+    }
+
+    public StepResult invokeStep(List<ToolCall> calls, java.util.function.Consumer<Tool> appeared) {
         // инструменту бывает важно знать, один ли он в этом шаге
-        CurrentStep.set(calls);
+        List<ToolCall> previous = CurrentStep.push(calls);
         try {
             List<ru.rainedev.raine.llm.Message> results = new ArrayList<>();
+            String visibleAction = "";
+            boolean replyDelivered = false;
             for (int index = 0; index < calls.size(); index++) {
                 ToolCall call = calls.get(index);
                 try {
-                    results.add(ru.rainedev.raine.llm.Message.toolResult(call.id(), clean(invokeOne(call, appeared))));
+                    Tool.Outcome outcome = invokeOne(call, appeared);
+                    results.add(ru.rainedev.raine.llm.Message.toolResult(call.id(), clean(outcome.output())));
+                    if (outcome.replyDelivered()) {
+                        replyDelivered = true;
+                    }
+                    if (outcome.acted() && !FINISHING.contains(call.name())) {
+                        visibleAction = call.name();
+                    }
                 } catch (LowQualityException failure) {
                     if (results.isEmpty()) throw failure;
                     results.add(ru.rainedev.raine.llm.Message.toolResult(call.id(), "Rejected: " + failure.getMessage()));
@@ -99,30 +201,35 @@ public final class Toolbox {
                         results.add(ru.rainedev.raine.llm.Message.toolResult(calls.get(skipped).id(),
                                 "Not executed: previous action was rejected. Decide again."));
                     }
-                    throw new PartialFailure(failure.getMessage(), results);
+                    throw new PartialFailure(failure.getMessage(), failure, results, index,
+                            visibleAction, replyDelivered);
                 }
             }
-            return results;
+            return new StepResult(results, visibleAction, replyDelivered);
         } finally {
-            CurrentStep.clear();
+            CurrentStep.pop(previous);
         }
     }
 
-    private String invokeOne(ToolCall call, java.util.function.Consumer<Tool> appeared) {
-        Tool tool = tools.get(call.name());
+    private Tool.Outcome invokeOne(ToolCall call, java.util.function.Consumer<Tool> appeared) {
+        Tool tool;
+        synchronized (tools) {
+            tool = tools.get(call.name());
+        }
         if (tool == null) {
-            return "Инструмент '%s' сейчас недоступен. Доступны: %s".formatted(call.name(), String.join(", ", names()));
+            return Tool.Outcome.text(
+                    "Инструмент '%s' сейчас недоступен. Доступны: %s".formatted(call.name(), String.join(", ", names())));
         }
         try {
             // инструменты, появившиеся по ходу дела, живут в этом же наборе
             // и исчезнут вместе с ним
-            return tool.handler().call(parse(call.arguments()), appeared);
+            return tool.callOutcome(parse(call.arguments()), appeared);
         } catch (LowQualityException e) {
             throw e;
         } catch (RuntimeException e) {
             Fatal.check(e);
-            String reason = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-            return "Не получилось: " + reason;
+            log.warn("Инструмент {} не отработал: {}", call.name(), e.toString());
+            return Tool.Outcome.text(NOTHING_WORKED);
         }
     }
 

@@ -31,7 +31,7 @@ public final class LiveConfig implements AutoCloseable {
     private final Path file;
     private final List<Consumer<Config>> listeners = new CopyOnWriteArrayList<>();
     private final ScheduledExecutorService watcher =
-            Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().name("raine-config").factory());
+            Executors.newSingleThreadScheduledExecutor(Thread.ofVirtual().name("rin-config").factory());
 
     private final Config initial;
     private volatile Config current;
@@ -43,7 +43,11 @@ public final class LiveConfig implements AutoCloseable {
         var changes = new java.util.ArrayList<String>();
         var hot = java.util.Set.of("lockdown", "lockdownAllowChannels", "behaviour", "repeat",
                 "diaryInjectionMaxLength", "diaryMinRelatedness", "llmTranscript", "sleepConsolidation",
-                "consolidation", "diaryConsolidationBudget");
+                "characterGrowthEnabled", "trustLedgerEnabled", "consolidation", "diaryConsolidationBudget",
+                "spontaneityChance", "channelPost", "channelPostCooldownSeconds",
+                // задержки внимания правят, пока она отвечает невпопад по скорости, —
+                // перезапуск ради цифры в файле обиднее самой правки
+                "noticeDelaySeconds", "noticeDelayOtherMinSeconds", "noticeDelayOtherMaxSeconds");
         for (var component : Config.class.getRecordComponents()) {
             if (hot.contains(component.getName())) continue;
             try {

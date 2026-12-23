@@ -45,6 +45,17 @@ public final class SleepConsolidation {
     /** Такой уверенностью модель помечает то, что стоит забыть. */
     private static final double FORGET = -0.99;
 
+    /**
+     * Близость, ниже которой запись считается чужой. Шкала нормирована так, что
+     * половина — это «никак не связано»: всё, что ниже, тянуть в одну переписку
+     * незачем. Без этой границы группа дорастала до предела по объёму, а не по
+     * смыслу, и за ночь в одну запись склеивалось несвязанное.
+     */
+    private static final double MIN_RELATEDNESS = 0.5;
+
+    /** Сколько записей сводится за раз: потолок и для коротких, и для длинных. */
+    private static final int MAX_GROUP = 6;
+
     private final Diary diary;
     private final LlmClient llm;
     private final java.util.function.Supplier<String> prompt;
@@ -118,7 +129,7 @@ public final class SleepConsolidation {
             if (rewritten.isEmpty()) {
                 continue;
             }
-            StoreResult stored = store(rewritten);
+            StoreResult stored = store(rewritten, origin(group));
             if (!stored.complete()) {
                 log.warn("Пересмотр не сохранён полностью — исходные записи остаются активными");
                 break;
@@ -148,6 +159,10 @@ public final class SleepConsolidation {
 
         int length = target.body().length();
         for (Diary.Match match : diary.query(target.embedding())) {
+            // выдача отсортирована по убыванию: дальше пойдут только чужие
+            if (match.relatedness() < MIN_RELATEDNESS || group.size() >= MAX_GROUP) {
+                break;
+            }
             if (length > maxBodyLength && group.size() >= 3) {
                 break;
             }
@@ -191,7 +206,29 @@ public final class SleepConsolidation {
     private record Replacement(String text, double confidence, double[] embedding) {}
     private record StoreResult(int saved, boolean complete) {}
 
-    private StoreResult store(String answer) {
+    /**
+     * Сведённая запись наследует секретность самого закрытого из исходных чатов.
+     * <p>
+     * Чат остаётся только когда все самые закрытые записи пришли из одного:
+     * сведённая из двух чужих личек не принадлежит ни одной из них, и случайному
+     * человеку показывать её нельзя.
+     */
+    private static Origin origin(List<DiaryEntry> group) {
+        Source source = group.stream()
+                .map(entry -> entry.metadata().source())
+                .reduce(Source.GENERAL, Source::strictest);
+        if (source == Source.GENERAL) {
+            return Origin.GENERAL;
+        }
+        List<Long> chats = group.stream()
+                .filter(entry -> entry.metadata().source() == source)
+                .map(entry -> entry.metadata().sourceChat())
+                .distinct()
+                .toList();
+        return new Origin(chats.size() == 1 ? chats.getFirst() : 0, source);
+    }
+
+    private StoreResult store(String answer, Origin origin) {
         List<Replacement> replacements = new ArrayList<>();
         boolean explicitForget = false;
         // Validate the entire answer and compute every embedding before writing anything.
@@ -226,7 +263,8 @@ public final class SleepConsolidation {
             List<DiaryEntry> created = new ArrayList<>();
             try {
                 for (Replacement replacement : replacements) {
-                    created.add(diary.save(replacement.text(), replacement.embedding(), replacement.confidence()));
+                    created.add(diary.save(replacement.text(), replacement.embedding(),
+                            replacement.confidence(), List.of(), origin));
                 }
             } catch (RuntimeException failure) {
                 for (DiaryEntry entry : created) Files.deleteIfExists(diary.directory().resolve(entry.id() + ".md"));

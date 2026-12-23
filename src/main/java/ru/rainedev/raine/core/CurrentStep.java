@@ -16,24 +16,31 @@ import ru.rainedev.raine.llm.ToolCall;
  */
 public final class CurrentStep {
 
-    private static final ThreadLocal<List<ToolCall>> CALLS = ThreadLocal.withInitial(List::of);
+    private static final ThreadLocal<List<ToolCall>> CALLS = new ThreadLocal<>();
 
     private CurrentStep() {}
 
-    static void set(List<ToolCall> calls) {
-        CALLS.set(calls == null ? List.of() : calls);
+    static List<ToolCall> push(List<ToolCall> calls) {
+        List<ToolCall> previous = CALLS.get();
+        CALLS.set(calls == null ? List.of() : List.copyOf(calls));
+        return previous;
     }
 
-    static void clear() {
-        CALLS.remove();
+    static void pop(List<ToolCall> previous) {
+        if (previous == null) {
+            CALLS.remove();
+        } else {
+            CALLS.set(previous);
+        }
     }
 
     /** Сколько раз этот инструмент вызван на текущем шаге. */
     public static long countOf(String toolName) {
-        return CALLS.get().stream().filter(call -> toolName.equals(call.name())).count();
+        return calls().stream().filter(call -> toolName.equals(call.name())).count();
     }
 
     public static List<ToolCall> calls() {
-        return CALLS.get();
+        List<ToolCall> current = CALLS.get();
+        return current == null ? List.of() : current;
     }
 }

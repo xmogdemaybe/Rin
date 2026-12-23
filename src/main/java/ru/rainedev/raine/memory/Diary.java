@@ -42,7 +42,11 @@ public final class Diary {
         double[] embed(String text);
     }
 
-    private Embedder embedder;
+    /**
+     * Кто считает вектор. volatile: поиск читает его вне замка, и без этого
+     * новый счётчик мог долго оставаться невидимым для других потоков.
+     */
+    private volatile Embedder embedder;
 
     public Diary(Path dir) {
         this.dir = dir;
@@ -118,23 +122,56 @@ public final class Diary {
                 meta.path("score").asDouble(0),
                 meta.path("confidence").asDouble(0),
                 meta.path("lastUsed").asText("never"),
-                meta.path("usageCount").asInt(0)));
+                meta.path("usageCount").asInt(0),
+                signals(meta),
+                Source.of(meta.path("source").asText("")),
+                // у прежних записей ключа нет вовсе — они читаются без адреса
+                meta.path("source_chat").asLong(0)));
+    }
+
+    /** Заметки о себе лежат рядом с эмбеддингом; у прежних записей их просто нет. */
+    private static List<TraitSignal> signals(JsonNode meta) {
+        JsonNode recorded = meta.path("signals");
+        if (!recorded.isArray()) {
+            return List.of();
+        }
+        List<TraitSignal> signals = new ArrayList<>();
+        for (JsonNode node : recorded) {
+            signals.add(new TraitSignal(
+                    node.path("kind").asText(""),
+                    node.path("trait").asText(""),
+                    node.path("valence").asDouble(0),
+                    node.path("intensity").asDouble(0),
+                    node.path("subject").asText(""),
+                    node.path("at").asText("")));
+        }
+        return List.copyOf(signals);
     }
 
     /** Найденная запись и то, насколько она близка запросу. */
     public record Match(DiaryEntry entry, double relatedness) {}
 
-    /** Все записи по убыванию близости. Порог применяет вызывающий — он у него плавающий. */
     /**
+     * Все записи по убыванию близости. Порог применяет вызывающий — он у него
+     * плавающий.
+     *
      * @param vector пустой — значит спрашивают не «что похоже», а «покажи всё»:
      *               так перебирают дневник для порыва и для пересмотра во сне.
      *               Досчитывать векторы в этом случае незачем — сравнивать
      *               всё равно не с чем, а обращений к сети выходит по числу
      *               записей
      */
-    public synchronized List<Match> query(double[] vector) {
-        List<Match> matches = new ArrayList<>(entries.size());
-        for (DiaryEntry entry : List.copyOf(entries.values())) {
+    public List<Match> query(double[] vector) {
+        // Под замком — только снимок. Досчёт вектора это сеть и диск, и на
+        // дневнике без векторов это по обращению на запись: под замком такая
+        // проверка останавливала сохранение, порыв и весь остальной дневник
+        // на десятки секунд, а то и на время таймаута эндпоинта.
+        List<DiaryEntry> snapshot;
+        synchronized (this) {
+            snapshot = List.copyOf(entries.values());
+        }
+        List<Match> matches = new ArrayList<>(snapshot.size());
+        for (DiaryEntry entry : snapshot) {
             DiaryEntry ready = vector.length == 0 ? entry : withEmbedding(entry, vector.length);
             // уверенность слегка поднимает запись в выдаче: проверенному верят охотнее
             double relatedness = Similarity.cosine(vector, ready.embedding())
@@ -158,7 +195,9 @@ public final class Diary {
             double[] embedding = embedder.embed(entry.body().replace("\t", "  "));
             DiaryEntry updated = new DiaryEntry(entry.id(), entry.body(), embedding, entry.metadata());
             write(updated);
-            entries.put(updated.id(), updated);
+            synchronized (this) {
+                entries.put(updated.id(), updated);
+            }
             log.info("Досчитан вектор для записи {}", updated.id());
             return updated;
         } catch (RuntimeException e) {
@@ -168,20 +207,11 @@ public final class Diary {
     }
 
     /**
-     * Забирает запись в контекст: начисляет опыт, сохраняет на диск и убирает
-     * из выдачи. Пока контекст не сброшен, та же запись повторно не всплывёт —
-     * иначе она жевалась бы по кругу, занимая место.
-     */
-    public synchronized DiaryEntry take(Match match) {
-        DiaryEntry updated = use(match);
-        entries.remove(updated.id());
-        return updated;
-    }
-
-    /**
      * Начисляет опыт и сохраняет, но оставляет запись в выдаче.
-     * Так поступает поиск по запросу: там от повторов защищаются в пределах
-     * одного запроса, а насовсем прятать запись незачем.
+     * <p>
+     * От повторов в одном разговоре вызывающий бережётся сам — он один знает,
+     * когда разговор начался заново. Прятать запись здесь значило бы потерять
+     * её для всей памяти до ближайшей ночной перезагрузки.
      */
     public synchronized DiaryEntry use(Match match) {
         DiaryEntry updated = match.entry()
@@ -193,20 +223,26 @@ public final class Diary {
 
     /** Новая запись. Идентификатор — время создания, как и у прежних. */
     public synchronized DiaryEntry save(String body, double[] embedding) {
-        return save(body, embedding, 0);
+        return save(body, embedding, 0, List.of(), Origin.GENERAL);
     }
 
     /**
      * @param confidence насколько записи доверять: -1 ложь, 0 предположение,
      *                   1 установленный факт. Пересматривается во сне
+     * @param signals    заметки о себе за этот разговор; хранятся в метаданных,
+     *                   рядом с эмбеддингом — их читает только ночной отбор
+     * @param origin     откуда запись попала в дневник: по метке и чату память
+     *                   решает, кому её вообще можно показывать
      */
-    public synchronized DiaryEntry save(String body, double[] embedding, double confidence) {
+    public synchronized DiaryEntry save(String body, double[] embedding, double confidence,
+                                        List<TraitSignal> signals, Origin origin) {
         long id = Instant.now().getEpochSecond();
         while (Files.exists(dir.resolve(id + ".md"))) {
             id++;
         }
         DiaryEntry entry = new DiaryEntry(String.valueOf(id), body.strip(), embedding,
-                new DiaryEntry.Metadata(0, confidence, "never", 0));
+                new DiaryEntry.Metadata(0, confidence, "never", 0, List.copyOf(signals),
+                        origin.source(), origin.chatId()));
         write(entry);
         entries.put(entry.id(), entry);
         return entry;
@@ -218,6 +254,20 @@ public final class Diary {
         meta.put("confidence", entry.metadata().confidence());
         meta.put("lastUsed", entry.metadata().lastUsed());
         meta.put("usageCount", entry.metadata().usageCount());
+        meta.put("source", entry.metadata().source().wire());
+        meta.put("source_chat", entry.metadata().sourceChat());
+        if (!entry.metadata().signals().isEmpty()) {
+            ArrayNode signals = meta.putArray("signals");
+            for (TraitSignal signal : entry.metadata().signals()) {
+                ObjectNode node = signals.addObject();
+                node.put("kind", signal.kind());
+                node.put("trait", signal.trait());
+                node.put("valence", signal.valence());
+                node.put("intensity", signal.intensity());
+                node.put("subject", signal.subject());
+                node.put("at", signal.at());
+            }
+        }
         ArrayNode vector = meta.putArray("embedding");
         for (double value : entry.embedding()) {
             vector.add(Math.round(value * 1_000_000d) / 1_000_000d);

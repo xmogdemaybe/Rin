@@ -1,10 +1,15 @@
 package ru.rainedev.raine.memory;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.regex.Pattern;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import ru.rainedev.raine.core.NotificationLoop;
 import ru.rainedev.raine.llm.LlmClient;
 import ru.rainedev.raine.llm.Message;
+import ru.rainedev.raine.phone.Markup;
+import ru.rainedev.raine.phone.ScreenMarkup;
 
 /**
  * Достаёт из дневника то, что относится к текущему разговору.
@@ -18,10 +23,24 @@ public final class DiaryMemory implements Memory {
 
     private static final Logger log = LoggerFactory.getLogger(DiaryMemory.class);
 
-    private static final String TAG = "your_diary_page additional_context just_for_reasoning no_plagiarism no_copy";
-
     /** Сколько последних сообщений описывают «о чём сейчас речь». */
     private static final int CONTEXT_DEPTH = 3;
+
+    /**
+     * Служебные поля записи: они описывают форму воспоминания — когда оно
+     * случилось, сколько раз служило и насколько важно, — а не то, что было.
+     */
+    private static final List<String> BOOKKEEPING = List.of(
+            "timestamps", "importance score", "similarities", "retrieval cues", "relationships", "usage");
+
+    /** "- ключ: смысл" — ключ отбрасывается, в журнале остаётся то, что произошло. */
+    private static final Pattern KEY_PREFIX = Pattern.compile("^-\\s*[A-Za-z ]{1,30}:\\s*");
+
+    /** Сколько букв смысла помещается в одну строку журнала. */
+    private static final int DIGEST = 80;
+
+    /** Сколько записей перечисляются в сводной строке, дальше — только счётчик. */
+    private static final int SHOWN_IN_LOG = 3;
 
     /**
      * Сколько букв запроса переживает дорогу до модели эмбеддингов. Её предел —
@@ -72,7 +91,7 @@ public final class DiaryMemory implements Memory {
     }
 
     @Override
-    public String recall(List<Message> recentContext) {
+    public String recall(List<Message> recentContext, Audience audience) {
         if (diary.isEmpty() || maxLength <= 0 || recentContext.isEmpty()) {
             return "";
         }
@@ -94,6 +113,7 @@ public final class DiaryMemory implements Memory {
                 vectorMillis, matches.size(), System.currentTimeMillis() - searchedAt);
 
         StringBuilder recalled = new StringBuilder();
+        List<String> remembered = new ArrayList<>();
         for (Diary.Match match : matches) {
             if (match.relatedness() < Math.max(floor, threshold)) {
                 if (recalled.isEmpty()) {
@@ -111,20 +131,66 @@ public final class DiaryMemory implements Memory {
             if (injected.contains(Fingerprint.of(match.entry().body()))) {
                 continue;
             }
-            DiaryEntry entry = diary.take(match);
+            Origin origin = match.entry().origin();
+            if (!audience.allows(origin.source(), origin.chatId())) {
+                // запись закрыта для этого зрителя: не показывать и не списывать её
+                // как вспомненную — вернётся та, что ему доступна
+                continue;
+            }
+            DiaryEntry entry = diary.use(match);
             injected.add(Fingerprint.of(entry.body()));
-            recalled.append("<").append(TAG).append(">\n")
-                    .append(entry.body()).append("\n")
-                    .append("</").append(TAG).append(">\n");
-            log.info("Вспомнилось (близость {}): {}", String.format("%.3f", match.relatedness()),
-                    entry.body().lines().findFirst().orElse("").strip());
+            String from = audience.attributionOf(origin.source(), origin.chatId());
+            recalled.append(DiaryMarkup.page(from, Markup.body(entry.body())));
+            remembered.add("%s (%.3f)".formatted(digest(entry.body()), match.relatedness()));
+        }
+        if (!remembered.isEmpty()) {
+            // одна сводная строка на шаг: по строке на запись выглядела как
+            // четыре таймстемпа подряд, хотя вспомнилось совсем другое
+            List<String> shown = remembered.subList(0, Math.min(SHOWN_IN_LOG, remembered.size()));
+            String tail = remembered.size() > shown.size()
+                    ? " | и ещё " + (remembered.size() - shown.size())
+                    : "";
+            log.info("Вспомнилось записей: {} — {}{}", remembered.size(), String.join(" | ", shown), tail);
         }
         return recalled.toString();
     }
 
     /**
+     * Смысл записи для журнала: первая строка, которая что-то рассказывает,
+     * а не служебное поле про форму воспоминания.
+     */
+    static String digest(String body) {
+        for (String line : body.lines().toList()) {
+            String text = line.strip();
+            if (text.isEmpty()) {
+                continue;
+            }
+            for (String key : BOOKKEEPING) {
+                if (text.startsWith("- " + key)) {
+                    text = "";
+                    break;
+                }
+            }
+            if (text.isEmpty()) {
+                continue;
+            }
+            String value = KEY_PREFIX.matcher(text).replaceFirst("").strip();
+            if (value.isEmpty()) {
+                // «- key messages:» без текста сама по себе ничего не значит
+                continue;
+            }
+            return value.length() <= DIGEST ? value : value.substring(0, DIGEST).strip() + "…";
+        }
+        return "";
+    }
+
+    /**
      * Запрос к памяти строится и по рассуждениям тоже, а не только по сказанному:
      * то, о чём она сейчас думает, точнее задаёт, что стоит вспомнить.
+     * <p>
+     * Подмешанные прежде воспоминания из запроса вырезаются: они лежат в тех же
+     * сообщениях, и без этого она вспоминала бы то, что относится к уже
+     * вспомненному, а не к разговору, — с каждым шагом всё дальше от темы.
      * <p>
      * Длина ограничена, и обрезается начало: у модели эмбеддингов свой предел,
      * а одно подробное описание фото или видео способно занять его целиком —
@@ -133,7 +199,8 @@ public final class DiaryMemory implements Memory {
      */
     static String topicOf(List<Message> context) {
         StringBuilder topic = new StringBuilder();
-        for (Message message : context.subList(Math.max(0, context.size() - CONTEXT_DEPTH), context.size())) {
+        List<Message> recent = NotificationLoop.withoutServedPings(context);
+        for (Message message : recent.subList(Math.max(0, recent.size() - CONTEXT_DEPTH), recent.size())) {
             append(topic, message.reasoningContent());
             append(topic, message.content());
         }
@@ -143,13 +210,31 @@ public final class DiaryMemory implements Memory {
     }
 
     private static void append(StringBuilder topic, String text) {
-        if (text != null && !text.isBlank()) {
-            topic.append(text).append("\n\n---\n\n");
+        if (text == null) {
+            return;
         }
+        String own = DiaryMarkup.strip(ScreenMarkup.stripScreen(text));
+        if (own.isBlank()) {
+            return;
+        }
+        topic.append(own).append("\n\n---\n\n");
     }
 
     /** Разговор начался заново — прежние воспоминания снова можно вспомнить. */
     public void forget() {
         injected.clear();
+    }
+
+    /**
+     * Снимок выданного. Холостой порыв, который цикл уберёт из истории, не
+     * должен ещё и сжигать записи: они вспомнились зря и обязаны вернуться.
+     */
+    public java.util.Set<Long> markInjected() {
+        return java.util.Set.copyOf(injected);
+    }
+
+    public void restoreInjected(java.util.Set<Long> snapshot) {
+        injected.clear();
+        injected.addAll(snapshot);
     }
 }

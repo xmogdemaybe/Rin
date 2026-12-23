@@ -12,6 +12,7 @@ import java.time.Duration;
 import java.util.List;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import ru.rainedev.raine.core.ErrorNote;
 
 /**
  * Генерация картинок на общей сети добровольцев: работа ставится в очередь,
@@ -120,7 +121,7 @@ public final class HordeClient {
 
         JsonNode response = request("generate/async", body);
         if (!response.hasNonNull("id")) {
-            throw new IllegalStateException("Очередь не приняла заявку: " + response);
+            throw new IllegalStateException("Очередь не приняла заявку: " + ErrorNote.of(response.toString()));
         }
         return response.get("id").asText();
     }
@@ -206,7 +207,7 @@ public final class HordeClient {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Загрузка прервана", e);
         } catch (IOException e) {
-            throw new IllegalStateException("Картинку не удалось забрать: " + e.getMessage(), e);
+            throw new IllegalStateException("Картинку не удалось забрать: " + ErrorNote.of(e.getMessage()), e);
         }
     }
 
@@ -222,14 +223,14 @@ public final class HordeClient {
             HttpResponse<String> response = http.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() / 100 != 2) {
                 throw new IllegalStateException("Очередь отказала (%d): %s"
-                        .formatted(response.statusCode(), response.body()));
+                        .formatted(response.statusCode(), ErrorNote.of(response.body())));
             }
             return mapper.readTree(response.body());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Запрос прерван", e);
         } catch (IOException e) {
-            throw new IllegalStateException("Очередь недоступна: " + e.getMessage(), e);
+            throw new IllegalStateException("Очередь недоступна: " + ErrorNote.of(e.getMessage()), e);
         }
     }
 
@@ -247,7 +248,7 @@ public final class HordeClient {
             Thread.currentThread().interrupt();
             throw new IllegalStateException("Ожидание прервано", e);
         } catch (IOException e) {
-            throw new IllegalStateException("Очередь недоступна: " + e.getMessage(), e);
+            throw new IllegalStateException("Очередь недоступна: " + ErrorNote.of(e.getMessage()), e);
         }
     }
 
