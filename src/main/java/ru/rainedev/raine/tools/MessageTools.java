@@ -126,202 +126,228 @@ final class MessageTools {
                     // «печатает…» держится всё время работы инструмента: пока считается
                     // вектор и грузится файл, собеседник иначе видит пустоту
                     try (TypingIndicator ignored = TypingIndicator.typing(actions, chatId)) {
-
-                    if (text.isEmpty() && photoName.isEmpty() && audioName.isEmpty()) {
-                        throw new LowQualityException("Пустое сообщение отправлять незачем — напиши, что хотела.");
-                    }
-                    if (!photoName.isEmpty() && !audioName.isEmpty()) {
-                        return Tool.Outcome.text("You cannot attach a photo and a voice message at once.");
-                    }
-                    if (!audioName.isEmpty() && !text.isEmpty()) {
-                        // у голосового не бывает подписи: либо голос, либо текст
-                        return Tool.Outcome.text("A voice message cannot carry text. Send them separately.");
-                    }
-                    if (inARow[0] > MAX_IN_A_ROW) {
-                        // предупреждения она перестаёт замечать — дальше только отказ
-                        return Tool.Outcome.text("Too many messages in a row. Stop and let them answer.");
-                    }
-                    if (text.length() > MAX_MESSAGE_LENGTH) {
-                        throw new LowQualityException(
-                                "Слишком длинно для переписки (%d символов). Разбей на несколько коротких сообщений."
-                                        .formatted(text.length()));
-                    }
-                    // чем длиннее реплика, тем выше шанс попросить разбить её на части.
-                    // мягкий отказ работает лучше жёсткого предела: короткие сообщения
-                    // становятся привычкой, а не исключением
-                    // придираемся, только если это единственная отправка за шаг:
-                    // когда она и так шлёт несколько реплик подряд, придирка ни к чему
-                    if (!text.contains("```")
-                            && CurrentStep.countOf("send_telegram_message") <= 1
-                            && random.nextDouble() < Math.clamp((text.length() - 50) / 200.0, 0, 1) * SPLIT_NUDGE) {
-                        throw new LowQualityException("""
-                                Разбей ответ на короткие отдельные сообщения. Например:
-                                - ахахаха
-                                - ты смешной
-                                - научишь так же?""");
-                    }
-                    Long quotedCheck = quotedMessageId(arguments);
-                    if (quotedCheck != null && quotedCheck == lastQuoted[0]) {
-                        // на одно и то же сообщение дважды подряд не отвечают
-                        quotedCheck = null;
-                    } else if (quotedCheck != null) {
-                        lastQuoted[0] = quotedCheck;
-                    }
-                    if (quotedCheck != null && telegram.message(chatId, quotedCheck).isEmpty()) {
-                        // сообщение из другого чата: модель путает чаты, а цитата
-                        // из чужой переписки — это уже утечка личного
-                        log.warn("Попытка процитировать сообщение {} не из этого чата", quotedCheck);
-                        return Tool.Outcome.text("That message is not from this chat. Quote only messages you see here, "
-                                + "or leave reply_to_message_id empty.");
-                    }
-
-                    // снимок уходит с первой строкой в подписи, остальные строки —
-                    // отдельными сообщениями следом, как обычная реплика
-                    if (!photoName.isEmpty()) {
-                        if (!ToolHelpers.isPlainFilename(photoName)) {
-                            return Tool.Outcome.text("Filename must be a plain name: no path, no drive letter.");
+                        Tool.Outcome invalid = rejectInvalidSend(text, photoName, audioName, inARow[0]);
+                        if (invalid != null) {
+                            return invalid;
                         }
-                        Path photo = ToolHelpers.fileInside(gallery.get(), photoName);
-                        if (photo == null) {
-                            return Tool.Outcome.text("There is no such photo. Take one with take_photo first.");
+                        QuoteCheck quote = resolveQuotedId(chatId, arguments, lastQuoted);
+                        if (quote.rejection() != null) {
+                            return quote.rejection();
                         }
-                        // подпись к снимку — то же сообщение, что и обычный текст:
-                        // лица считаются и на ней
-                        List<String> pieces = piecesToSend(chatId, text);
-                        long sent;
-                        try (TypingIndicator uploading = TypingIndicator.uploadingPhoto(actions, chatId)) {
-                            sent = confirmDelivery(actions.sendPhoto(chatId, photo,
-                                    pieces.isEmpty() ? "" : pieces.getFirst()));
+                        // снимок уходит с первой строкой в подписи, остальные строки —
+                        // отдельными сообщениями следом, как обычная реплика
+                        if (!photoName.isEmpty()) {
+                            return sendPhoto(chatId, text, photoName, inARow);
                         }
-                        if (sent == 0) {
-                            return Tool.Outcome.text("The photo could not be sent. Something is wrong with the connection "
-                                    + "or the account.");
+                        if (!audioName.isEmpty()) {
+                            return sendVoice(chatId, audioName);
                         }
-                        if (screen != null) {
-                            screen.markSent(chatId, sent);
-                        }
-                        log.info("Фото отправлено в чат {}: {}", chatId, photoName);
-                        for (String rest : pieces.subList(Math.min(1, pieces.size()), pieces.size())) {
-                            try {
-                                rhythm.sleepBefore(rest.length(), () -> actions.typing(chatId));
-                                long restSent = confirmDelivery(actions.sendMessage(chatId, rest, null));
-                                if (restSent == 0) {
-                                    inARow[0]++;
-                                    return Tool.Outcome.delivered(
-                                            "Photo sent, but the follow-up text could not be delivered.");
-                                }
-                                if (screen != null) {
-                                    screen.markSent(chatId, restSent);
-                                }
-                            } catch (RuntimeException e) {
-                                Fatal.check(e);
-                                log.warn("Не удалось доотправить подпись после фото в чат {}: {}", chatId, e.toString());
-                                inARow[0]++;
-                                return Tool.Outcome.delivered(
-                                        "Photo sent, but the follow-up text could not be delivered.");
-                            }
-                        }
-                        inARow[0]++;
-                        return Tool.Outcome.delivered("Photo sent.");
-                    }
-
-                    if (!audioName.isEmpty()) {
-                        if (!ToolHelpers.isPlainFilename(audioName)) {
-                            return Tool.Outcome.text("Filename must be a plain name: no path, no drive letter.");
-                        }
-                        Path recorded = ToolHelpers.fileInside(voiceDir.get(), audioName);
-                        if (recorded == null) {
-                            return Tool.Outcome.text(
-                                    "There is no such voice message. Record one with record_audio first.");
-                        }
-                        long sent;
-                        try (TypingIndicator recording = TypingIndicator.recordingVoice(actions, chatId)) {
-                            sent = confirmDelivery(actions.sendVoice(chatId, recorded, ToolHelpers.secondsOf(recorded)));
-                        }
-                        if (sent == 0) {
-                            return Tool.Outcome.text(
-                                    "The voice message could not be sent. Something is wrong with the connection "
-                                            + "or the account.");
-                        }
-                        if (screen != null) {
-                            screen.markSent(chatId, sent);
-                        }
-                        log.info("Голосовое отправлено в чат {}: {}", chatId, audioName);
-                        return Tool.Outcome.delivered("Voice message sent.");
-                    }
-
-                    antiRepeat.check(chatId, text);
-
-                    boolean allowTypos = !"false".equalsIgnoreCase(arguments.path("allow_typos").asText("true"));
-                    Long quoted = quotedCheck;
-
-                    long lastSent = 0;
-
-                    // переносы строк внутри одной реплики — это отдельные сообщения
-                    List<String> pieces = piecesToSend(chatId, text);
-                    if (pieces.isEmpty()) {
-                        // лица срезаны, а слов за ними не было
-                        return Tool.Outcome.text(
-                                "Nothing was sent — without the text faces this message had no words left.");
-                    }
-                    boolean anySent = false;
-                    for (String piece : pieces) {
-                        Typos.Slip slip = allowTypos
-                                ? Typos.maybeAdd(piece, TYPO_PROBABILITY, random)
-                                : new Typos.Slip(piece, "");
-
-                        long sent;
-                        try {
-                            actions.typing(chatId);
-                            rhythm.sleepBefore(slip.text().length(), () -> actions.typing(chatId));
-                            // номер, который отдаётся модели, — настоящий: по временному
-                            // не поправить и не удалить только что отправленное
-                            long temporary = actions.sendMessage(chatId, slip.text(), quoted);
-                            sent = confirmDelivery(temporary);
-                        } catch (RuntimeException e) {
-                            Fatal.check(e);
-                            if (anySent) {
-                                log.warn("Не удалось доотправить часть сообщения в чат {}: {}", chatId, e.toString());
-                                inARow[0]++;
-                                return Tool.Outcome.delivered(
-                                        "Part of the message was sent, but the rest could not be delivered.");
-                            }
-                            throw e;
-                        }
-                        if (sent == 0) {
-                            if (anySent) {
-                                inARow[0]++;
-                                return Tool.Outcome.delivered(
-                                        "Part of the message was sent, but the rest could not be delivered.");
-                            }
-                            return Tool.Outcome.text("The message could not be sent. Something is wrong with the connection "
-                                    + "or the account.");
-                        }
-                        anySent = true;
-                        quoted = null;   // цитата уместна только у первого сообщения
-                        lastSent = sent;
-                        log.info("Отправлено в чат {}: {}", chatId, slip.text());
-                        if (screen != null) {
-                            // отправленное считается показанным: без этого следующий
-                            // снимок чата напечатал бы её же слова третьим копированием
-                            screen.markSent(chatId, sent);
-                        }
-
-                        if (slip.happened()) {
-                            try {
-                                fixTypo(chatId, sent, piece);
-                            } catch (RuntimeException e) {
-                                Fatal.check(e);
-                                log.warn("Не удалось исправить опечатку в чате {}: {}", chatId, e.toString());
-                            }
-                        }
-                    }
-                    // считаем вызовы, а не строки: реплика, разбитая на три части,
-                    // остаётся одной репликой
-                    inARow[0]++;
-                    return Tool.Outcome.delivered(textSendResult(inARow[0], lastSent));
+                        return sendText(chatId, arguments, text, quote.id(), inARow);
                     }
                 });
+    }
+
+    private record QuoteCheck(Long id, Tool.Outcome rejection) {}
+
+    private Tool.Outcome rejectInvalidSend(String text, String photoName, String audioName, int inARow) {
+        if (text.isEmpty() && photoName.isEmpty() && audioName.isEmpty()) {
+            throw new LowQualityException("Пустое сообщение отправлять незачем — напиши, что хотела.");
+        }
+        if (!photoName.isEmpty() && !audioName.isEmpty()) {
+            return Tool.Outcome.text("You cannot attach a photo and a voice message at once.");
+        }
+        if (!audioName.isEmpty() && !text.isEmpty()) {
+            // у голосового не бывает подписи: либо голос, либо текст
+            return Tool.Outcome.text("A voice message cannot carry text. Send them separately.");
+        }
+        if (inARow > MAX_IN_A_ROW) {
+            // предупреждения она перестаёт замечать — дальше только отказ
+            return Tool.Outcome.text("Too many messages in a row. Stop and let them answer.");
+        }
+        if (text.length() > MAX_MESSAGE_LENGTH) {
+            throw new LowQualityException(
+                    "Слишком длинно для переписки (%d символов). Разбей на несколько коротких сообщений."
+                            .formatted(text.length()));
+        }
+        // чем длиннее реплика, тем выше шанс попросить разбить её на части.
+        // мягкий отказ работает лучше жёсткого предела: короткие сообщения
+        // становятся привычкой, а не исключением
+        // придираемся, только если это единственная отправка за шаг:
+        // когда она и так шлёт несколько реплик подряд, придирка ни к чему
+        if (!text.contains("```")
+                && CurrentStep.countOf("send_telegram_message") <= 1
+                && random.nextDouble() < Math.clamp((text.length() - 50) / 200.0, 0, 1) * SPLIT_NUDGE) {
+            throw new LowQualityException("""
+                    Разбей ответ на короткие отдельные сообщения. Например:
+                    - ахахаха
+                    - ты смешной
+                    - научишь так же?""");
+        }
+        return null;
+    }
+
+    private QuoteCheck resolveQuotedId(long chatId, JsonNode arguments, long[] lastQuoted) {
+        Long quotedCheck = quotedMessageId(arguments);
+        if (quotedCheck != null && quotedCheck == lastQuoted[0]) {
+            // на одно и то же сообщение дважды подряд не отвечают
+            quotedCheck = null;
+        } else if (quotedCheck != null) {
+            lastQuoted[0] = quotedCheck;
+        }
+        if (quotedCheck != null && telegram.message(chatId, quotedCheck).isEmpty()) {
+            // сообщение из другого чата: модель путает чаты, а цитата
+            // из чужой переписки — это уже утечка личного
+            log.warn("Попытка процитировать сообщение {} не из этого чата", quotedCheck);
+            return new QuoteCheck(null, Tool.Outcome.text("That message is not from this chat. Quote only messages you see here, "
+                    + "or leave reply_to_message_id empty."));
+        }
+        return new QuoteCheck(quotedCheck, null);
+    }
+
+    private Tool.Outcome sendPhoto(long chatId, String text, String photoName, int[] inARow) {
+        if (!ToolHelpers.isPlainFilename(photoName)) {
+            return Tool.Outcome.text("Filename must be a plain name: no path, no drive letter.");
+        }
+        Path photo = ToolHelpers.fileInside(gallery.get(), photoName);
+        if (photo == null) {
+            return Tool.Outcome.text("There is no such photo. Take one with take_photo first.");
+        }
+        // подпись к снимку — то же сообщение, что и обычный текст:
+        // лица считаются и на ней
+        List<String> pieces = piecesToSend(chatId, text);
+        long sent;
+        try (TypingIndicator uploading = TypingIndicator.uploadingPhoto(actions, chatId)) {
+            sent = confirmDelivery(actions.sendPhoto(chatId, photo,
+                    pieces.isEmpty() ? "" : pieces.getFirst()));
+        }
+        if (sent == 0) {
+            return Tool.Outcome.text("The photo could not be sent. Something is wrong with the connection "
+                    + "or the account.");
+        }
+        if (screen != null) {
+            screen.markSent(chatId, sent);
+        }
+        log.info("Фото отправлено в чат {}: {}", chatId, photoName);
+        for (String rest : pieces.subList(Math.min(1, pieces.size()), pieces.size())) {
+            try {
+                rhythm.sleepBefore(rest.length(), () -> actions.typing(chatId));
+                long restSent = confirmDelivery(actions.sendMessage(chatId, rest, null));
+                if (restSent == 0) {
+                    inARow[0]++;
+                    return Tool.Outcome.delivered(
+                            "Photo sent, but the follow-up text could not be delivered.");
+                }
+                if (screen != null) {
+                    screen.markSent(chatId, restSent);
+                }
+            } catch (RuntimeException e) {
+                Fatal.check(e);
+                log.warn("Не удалось доотправить подпись после фото в чат {}: {}", chatId, e.toString());
+                inARow[0]++;
+                return Tool.Outcome.delivered(
+                        "Photo sent, but the follow-up text could not be delivered.");
+            }
+        }
+        inARow[0]++;
+        return Tool.Outcome.delivered("Photo sent.");
+    }
+
+    private Tool.Outcome sendVoice(long chatId, String audioName) {
+        if (!ToolHelpers.isPlainFilename(audioName)) {
+            return Tool.Outcome.text("Filename must be a plain name: no path, no drive letter.");
+        }
+        Path recorded = ToolHelpers.fileInside(voiceDir.get(), audioName);
+        if (recorded == null) {
+            return Tool.Outcome.text(
+                    "There is no such voice message. Record one with record_audio first.");
+        }
+        long sent;
+        try (TypingIndicator recording = TypingIndicator.recordingVoice(actions, chatId)) {
+            sent = confirmDelivery(actions.sendVoice(chatId, recorded, ToolHelpers.secondsOf(recorded)));
+        }
+        if (sent == 0) {
+            return Tool.Outcome.text(
+                    "The voice message could not be sent. Something is wrong with the connection "
+                            + "or the account.");
+        }
+        if (screen != null) {
+            screen.markSent(chatId, sent);
+        }
+        log.info("Голосовое отправлено в чат {}: {}", chatId, audioName);
+        return Tool.Outcome.delivered("Voice message sent.");
+    }
+
+    private Tool.Outcome sendText(long chatId, JsonNode arguments, String text, Long quotedCheck, int[] inARow) {
+        antiRepeat.check(chatId, text);
+
+        boolean allowTypos = !"false".equalsIgnoreCase(arguments.path("allow_typos").asText("true"));
+        Long quoted = quotedCheck;
+
+        long lastSent = 0;
+
+        // переносы строк внутри одной реплики — это отдельные сообщения
+        List<String> pieces = piecesToSend(chatId, text);
+        if (pieces.isEmpty()) {
+            // лица срезаны, а слов за ними не было
+            return Tool.Outcome.text(
+                    "Nothing was sent — without the text faces this message had no words left.");
+        }
+        boolean anySent = false;
+        for (String piece : pieces) {
+            Typos.Slip slip = allowTypos
+                    ? Typos.maybeAdd(piece, TYPO_PROBABILITY, random)
+                    : new Typos.Slip(piece, "");
+
+            long sent;
+            try {
+                actions.typing(chatId);
+                rhythm.sleepBefore(slip.text().length(), () -> actions.typing(chatId));
+                // номер, который отдаётся модели, — настоящий: по временному
+                // не поправить и не удалить только что отправленное
+                long temporary = actions.sendMessage(chatId, slip.text(), quoted);
+                sent = confirmDelivery(temporary);
+            } catch (RuntimeException e) {
+                Fatal.check(e);
+                if (anySent) {
+                    log.warn("Не удалось доотправить часть сообщения в чат {}: {}", chatId, e.toString());
+                    inARow[0]++;
+                    return Tool.Outcome.delivered(
+                            "Part of the message was sent, but the rest could not be delivered.");
+                }
+                throw e;
+            }
+            if (sent == 0) {
+                if (anySent) {
+                    inARow[0]++;
+                    return Tool.Outcome.delivered(
+                            "Part of the message was sent, but the rest could not be delivered.");
+                }
+                return Tool.Outcome.text("The message could not be sent. Something is wrong with the connection "
+                        + "or the account.");
+            }
+            anySent = true;
+            quoted = null;   // цитата уместна только у первого сообщения
+            lastSent = sent;
+            log.info("Отправлено в чат {}: {}", chatId, slip.text());
+            if (screen != null) {
+                // отправленное считается показанным: без этого следующий
+                // снимок чата напечатал бы её же слова третьим копированием
+                screen.markSent(chatId, sent);
+            }
+
+            if (slip.happened()) {
+                try {
+                    fixTypo(chatId, sent, piece);
+                } catch (RuntimeException e) {
+                    Fatal.check(e);
+                    log.warn("Не удалось исправить опечатку в чате {}: {}", chatId, e.toString());
+                }
+            }
+        }
+        // считаем вызовы, а не строки: реплика, разбитая на три части,
+        // остаётся одной репликой
+        inARow[0]++;
+        return Tool.Outcome.delivered(textSendResult(inARow[0], lastSent));
     }
 
     /**
