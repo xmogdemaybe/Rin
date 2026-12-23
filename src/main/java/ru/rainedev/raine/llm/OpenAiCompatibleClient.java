@@ -54,7 +54,7 @@ public final class OpenAiCompatibleClient implements LlmClient {
      */
     private static final int MAX_OUTPUT_TOKENS = 8192;
 
-    private final ObjectMapper mapper = new ObjectMapper();
+    private static final ObjectMapper mapper = new ObjectMapper();
 
     /** Предел кэша подписей: процесс живёт неделями, а подписи нужны на ход. */
     private static final int SIGNATURE_CACHE = 256;
@@ -94,6 +94,7 @@ public final class OpenAiCompatibleClient implements LlmClient {
      */
     private volatile boolean toolChoiceUnsupported;
     private volatile boolean fallbackToolChoiceUnsupported;
+    private volatile boolean providerUnsupported;
 
     /** Предел модели эмбеддингов — 8192 токена; на кириллице это заметно меньше букв. */
     private static final int MAX_EMBEDDING_CHARS = 8_000;
@@ -287,7 +288,7 @@ public final class OpenAiCompatibleClient implements LlmClient {
             body.set("tools", tools);
             body.put("tool_choice", toolChoice);
         }
-        ObjectNode provider = providerBody();
+        ObjectNode provider = providerUnsupported ? null : providerBody();
         if (provider != null) {
             body.set("provider", provider);
         }
@@ -605,9 +606,9 @@ public final class OpenAiCompatibleClient implements LlmClient {
             }
             applyThoughtSignatures(body, messages, fallback);
         }
-        if (fallback) {
-            // резервный канал может быть совсем другим провайдером: чужие
-            // правила роутинга ему не указ
+        if (fallback || providerUnsupported) {
+            // резервный канал может быть другим провайдером, либо основной эндпоинт
+            // уже отверг поле provider: правила роутинга ему не указ
             body.remove("provider");
         }
     }
@@ -633,6 +634,12 @@ public final class OpenAiCompatibleClient implements LlmClient {
             if (fallback) fallbackUsesSignatures = true;
             else primaryUsesSignatures = true;
             log.warn("Эндпоинт потребовал thought_signature — повторяю с маркером импортированной истории");
+            return new Recovery(fallback, retryPrimary, attempt - 1);
+        }
+        if (!fallback && status == 400 && !providerUnsupported
+                && body.has("provider") && unsupportedProvider(responseBody)) {
+            providerUnsupported = true;
+            log.warn("Эндпоинт отверг поле provider — повторяю без маршрутизации провайдеров");
             return new Recovery(fallback, retryPrimary, attempt - 1);
         }
         if (status == 400 && TOOL_CHOICE_REQUIRED.equals(body.path("tool_choice").asText())) {
@@ -739,10 +746,10 @@ public final class OpenAiCompatibleClient implements LlmClient {
                 if (failure.requiresOperator()) {
                     // общий адрес — общий ключ и общий платёжный счёт; свой
                     // провайдер у зрения или эмбеддингов отказ чата не закрывает
-                    if (visionBaseUrl.equals(config.baseUrl())) {
+                    if (sameEndpoint(visionBaseUrl, config.baseUrl())) {
                         visionBlocked = failure;
                     }
-                    if (embeddingBaseUrl.equals(config.baseUrl())) {
+                    if (sameEndpoint(embeddingBaseUrl, config.baseUrl())) {
                         embeddingBlocked = failure;
                     }
                 }
@@ -752,9 +759,42 @@ public final class OpenAiCompatibleClient implements LlmClient {
         }
     }
 
+    private static JsonNode errorNode(JsonNode root) {
+        return root.isArray() && !root.isEmpty() ? root.get(0).path("error") : root.path("error");
+    }
+
+    private static boolean unsupportedProvider(String responseBody) {
+        if (responseBody == null || responseBody.isBlank()) {
+            return false;
+        }
+        try {
+            JsonNode error = errorNode(mapper.readTree(responseBody));
+            String message = error.path("message").asText("").toLowerCase(java.util.Locale.ROOT);
+            String param = error.path("param").asText("").toLowerCase(java.util.Locale.ROOT);
+            if ("provider".equals(param)
+                    && (message.contains("unknown") || message.contains("unsupported")
+                    || message.contains("unrecognized") || message.contains("not permitted")
+                    || message.contains("additional properties"))) {
+                return true;
+            }
+            if (message.contains("unknown name \"provider\"") || message.contains("unknown name 'provider'")) {
+                return true;
+            }
+            if (!message.contains("provider")) {
+                return false;
+            }
+            return message.contains("unknown field")
+                    || message.contains("unrecognized request argument")
+                    || message.contains("extra inputs are not permitted")
+                    || message.contains("additional properties");
+        } catch (IOException ignored) {
+            return false;
+        }
+    }
+
     private boolean missingSignature(String response) {
         try {
-            String message = mapper.readTree(response).path("error").path("message")
+            String message = errorNode(mapper.readTree(response)).path("message")
                     .asText("").toLowerCase(java.util.Locale.ROOT);
             return message.contains("thought_signature") && (message.contains("missing") || message.contains("required"));
         } catch (IOException ignored) {
@@ -766,7 +806,7 @@ public final class OpenAiCompatibleClient implements LlmClient {
         if (status == 402 || status == 429) return true;
         if (status < 400 || status >= 500 || status == 401) return false;
         try {
-            JsonNode error = mapper.readTree(response).path("error");
+            JsonNode error = errorNode(mapper.readTree(response));
             for (String field : List.of("code", "type", "status")) {
                 String code = error.path(field).asText("").toLowerCase(java.util.Locale.ROOT);
                 if (java.util.Set.of("insufficient_quota", "quota_exceeded", "resource_exhausted",
@@ -843,14 +883,15 @@ public final class OpenAiCompatibleClient implements LlmClient {
         } catch (IOException e) {
             return java.util.Optional.empty();
         }
+        JsonNode error = errorNode(root);
         java.util.Optional<Duration> stated = durationOf(root.path("retryDelay"))
-                .or(() -> durationOf(root.path("error").path("retryDelay")))
-                .or(() -> firstRetryDelay(root.path("error").path("details")))
+                .or(() -> durationOf(error.path("retryDelay")))
+                .or(() -> firstRetryDelay(error.path("details")))
                 .or(() -> firstRetryDelay(root.path("details")));
         if (stated.isPresent()) {
             return stated;
         }
-        java.util.regex.Matcher hint = TRY_AGAIN.matcher(root.path("error").path("message").asText(""));
+        java.util.regex.Matcher hint = TRY_AGAIN.matcher(error.path("message").asText(""));
         if (!hint.find()) {
             return java.util.Optional.empty();
         }
