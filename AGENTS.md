@@ -30,7 +30,8 @@ after every small edit when a targeted run covers the change.
   `.java` size limits (`warn > 800`, `fail > 1200` for `src/main/java` and
   `src/test/java`) as tripwires, not quotas. Do not fragment cohesive 600–950-line
   modules (e.g., `OpenAiCompatibleClient`, `StickerTools`), and do not add
-  single-call helpers, registry files, or unrequested config keys.
+  single-call helpers, registry files, unrequested config keys, or unnecessary new
+  classes when a task can be solved cleanly inline in a few lines.
 - **Separate splits from fixes:** never mix bugfixes or optimizations into a
   behavior-preserving split commit.
 - **Minimal diff:** keep formatting and neighboring code, imports, and methods
@@ -57,7 +58,9 @@ after every small edit when a targeted run covers the change.
 - **New features:** verify the worker thread is never blocked by synchronous
   waits, and respect existing budgets, caches, and `Retention` cleanup rules.
 - **Mutation / blind-spot analysis:** run only on explicit owner request or
-  during audits of critical nodes.
+  during audits of critical nodes. When run, a surviving mutation in new code is
+  a coverage gap, not a pass — either strengthen the test or explicitly report
+  the section that cannot be unit-tested without a live environment.
 
 ## Git & Commits
 
@@ -70,10 +73,13 @@ after every small edit when a targeted run covers the change.
 - **Remotes:** private `rin/main` is the working line. Public `fork/master` is
   pushed only on explicit order after verifying no live `config.properties` values
   or secrets appear in the diff. `origin` and `upstream` are read-only sources.
-- **Clean history:** one logical step = one commit. Avoid merge commits
-  (`--ff-only` / `rebase`; `merge --squash` is allowed only for a messy branch of
-  a single feature, never to mix split and fix phases). Fold follow-up fixes to a
-  fresh feature via `amend` or `squash` before integrating.
+- **Clean history:** one logical step = one commit. Put multi-step tasks and
+  TDD/mutation work on an isolated branch from `main`, merge back via `--ff-only`,
+  then delete the branch; small targeted fixes, tests, or docs may be committed
+  directly to `main` with owner agreement. Avoid merge commits (`--ff-only` /
+  `rebase`; `merge --squash` is allowed only for a messy branch of a single
+  feature, never to mix split and fix phases). Fold follow-up fixes to a fresh
+  feature via `amend` or `squash` before integrating.
 - **Docs in sync:** update `docs/fork-features.md` and `config.properties.example`
   in the same commit as behavior changes — no separate `docs:` commits for features.
   Rebuilding the live bot copy is a separate agreement with the owner.
@@ -90,7 +96,7 @@ after every small edit when a targeted run covers the change.
   `cache/`, `logs/`.
 - Edit prompt templates only in `prompts-example/`; live `prompts/` stays untracked.
 - Never rename the `ru.rainedev.raine` package or `raine.*` system properties.
-- Respect built-in budgets (`sleep_consolidation_max_requests`,
+- Respect built-in budgets (sleep/`Rest`, `sleep_consolidation_max_requests`,
   `sleep_consolidation_max_tokens`, anti-repeat). Keep chances, retry delays, and
   failure pauses as hardcoded constants unless the owner explicitly requests config keys.
 - Do not add Docker, the official Bot API instead of TDLib, or profile files for
