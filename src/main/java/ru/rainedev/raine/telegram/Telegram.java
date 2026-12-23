@@ -6,7 +6,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import ru.rainedev.raine.core.Fatal;
@@ -57,6 +56,8 @@ public final class Telegram {
     private volatile Boolean premium;
 
     private final Throttle throttle = new Throttle();
+    private final SentMessageTracker sent = new SentMessageTracker();
+    private final StickerCatalog stickers = new StickerCatalog(this::ask);
 
     /**
      * Ограничитель один на весь аккаунт. У действий был свой: два независимых
@@ -725,23 +726,14 @@ public final class Telegram {
      */
     public record StickerRef(int fileId, String remoteId, String emoji, int width, int height) {}
 
-    private final Map<Long, StickerRef> stickerFiles = new ConcurrentHashMap<>();
-
-    /** Номера паков, уже переведённые в короткие имена. */
-    private final Map<Long, String> packNames = new ConcurrentHashMap<>();
-
     public void rememberSticker(TdApi.Sticker sticker) {
-        if (sticker == null || sticker.sticker == null) {
-            return;
-        }
-        String remote = sticker.sticker.remote == null ? "" : sticker.sticker.remote.id;
-        stickerFiles.put(sticker.id, new StickerRef(sticker.sticker.id, remote,
-                sticker.emoji == null ? "" : sticker.emoji, sticker.width, sticker.height));
+        stickers.rememberSticker(sticker);
     }
 
     /** @return что известно про стикер или пусто, если такой не попадался */
     public Optional<StickerRef> sticker(long stickerId) {
-        return Optional.ofNullable(stickerFiles.get(stickerId));
+        return stickers.sticker(stickerId)
+                .map(s -> new StickerRef(s.fileId(), s.remoteId(), s.emoji(), s.width(), s.height()));
     }
 
     /**
@@ -750,35 +742,12 @@ public final class Telegram {
      * их нельзя ни отправить, ни забрать себе поштучно.
      */
     public Optional<TdApi.StickerSet> stickerSet(String nameOrLink) {
-        String name = stickerSetName(nameOrLink);
-        if (name.isEmpty()) {
-            return Optional.empty();
-        }
-        try {
-            TdApi.SearchStickerSet request = new TdApi.SearchStickerSet();
-            request.name = name;
-            TdApi.StickerSet set = ask(request);
-            for (TdApi.Sticker sticker : set.stickers) {
-                rememberSticker(sticker);
-            }
-            // память об имени наполняется бесплатно: тот, кто открыл пак, уже
-            // знает, как зовётся каждый его стикер
-            packNames.put(set.id, set.name == null ? "" : set.name);
-            return Optional.of(set);
-        } catch (RuntimeException e) {
-            log.debug("Пак {} не нашёлся: {}", name, e.getMessage());
-            return Optional.empty();
-        }
+        return stickers.stickerSet(nameOrLink);
     }
 
     /** Короткое имя пака по его номеру — то, чем зовут {@code sticker_pack}. */
     public String packName(long setId) {
-        return packName(packNames, setId, id -> {
-            TdApi.GetStickerSet request = new TdApi.GetStickerSet();
-            request.setId = id;
-            String name = ask(request).name;
-            return Optional.of(name == null ? "" : name);
-        });
+        return stickers.packName(setId);
     }
 
     /**
@@ -790,21 +759,7 @@ public final class Telegram {
      */
     static String packName(Map<Long, String> memo, long setId,
                            java.util.function.Function<Long, Optional<String>> ask) {
-        if (setId == 0) {
-            return "";   // стикер без пака: спрашивать не о чем
-        }
-        String known = memo.get(setId);
-        if (known != null) {
-            return known;
-        }
-        String found = "";
-        try {
-            found = ask.apply(setId).orElse("");
-        } catch (RuntimeException e) {
-            log.debug("Пак {} не отозвался: {}", setId, e.getMessage());
-        }
-        memo.put(setId, found);
-        return found;
+        return StickerCatalog.packName(memo, setId, ask);
     }
 
     /**
@@ -812,28 +767,12 @@ public final class Telegram {
      * в самом Telegram — а стикеры из неустановленного пака человек не пришлёт.
      */
     public void installStickerSet(long setId) {
-        TdApi.ChangeStickerSet request = new TdApi.ChangeStickerSet();
-        request.setId = setId;
-        request.isInstalled = true;
-        ask(request);
+        stickers.installStickerSet(setId);
     }
 
     /** Свои паки: по ним видно, из чего вообще есть что выбрать. */
     public List<TdApi.StickerSetInfo> stickerSets() {
-        try {
-            TdApi.GetInstalledStickerSets request = new TdApi.GetInstalledStickerSets();
-            request.stickerType = new TdApi.StickerTypeRegular();
-            List<TdApi.StickerSetInfo> sets = List.of(ask(request).sets);
-            // имена установленных паков известны из этого же ответа: пока они
-            // в памяти, стикер из любого из них не стоит ни одного запроса
-            for (TdApi.StickerSetInfo set : sets) {
-                packNames.put(set.id, set.name == null ? "" : set.name);
-            }
-            return sets;
-        } catch (RuntimeException e) {
-            log.debug("Установленные паки недоступны: {}", e.getMessage());
-            return List.of();
-        }
+        return stickers.stickerSets();
     }
 
     /**
@@ -841,112 +780,33 @@ public final class Telegram {
      * с собачкой или просто именем. Telegram же понимает только короткое имя.
      */
     static String stickerSetName(String nameOrLink) {
-        if (nameOrLink == null) {
-            return "";
-        }
-        String name = nameOrLink.strip();
-        int addstickers = name.lastIndexOf("addstickers/");
-        if (addstickers >= 0) {
-            name = name.substring(addstickers + "addstickers/".length());
-        }
-        // хвост ссылки вроде ?single и обрамление из скобок или кавычек
-        int query = name.indexOf('?');
-        if (query >= 0) {
-            name = name.substring(0, query);
-        }
-        return name.replace("@", "").replace("/", "").strip();
+        return StickerCatalog.stickerSetName(nameOrLink);
     }
 
     /** Сохранённые и недавние стикеры — то, чем она реально пользуется. */
     public List<TdApi.Sticker> savedStickers(int limit) {
-        List<TdApi.Sticker> result = new ArrayList<>();
-        try {
-            result.addAll(List.of(ask(new TdApi.GetFavoriteStickers()).stickers));
-        } catch (RuntimeException e) {
-            log.debug("Избранные стикеры недоступны: {}", e.getMessage());
-        }
-        try {
-            TdApi.GetRecentStickers recent = new TdApi.GetRecentStickers();
-            for (TdApi.Sticker sticker : ask(recent).stickers) {
-                if (result.stream().noneMatch(known -> known.id == sticker.id)) {
-                    result.add(sticker);
-                }
-            }
-        } catch (RuntimeException e) {
-            log.debug("Недавние стикеры недоступны: {}", e.getMessage());
-        }
-        result.forEach(this::rememberSticker);
-        return result.size() > limit ? result.subList(0, limit) : result;
+        return stickers.savedStickers(limit);
     }
 
-    /**
-     * Отправленное сообщение сначала получает временный номер, и только потом
-     * Telegram присылает настоящий. Если отдать модели временный, она не сможет
-     * ни поправить свою же реплику, ни удалить её: правка уйдёт в никуда.
-     */
-    private final Map<Long, java.util.concurrent.CompletableFuture<Long>> pendingSends = new ConcurrentHashMap<>();
-
-    /** Больше половины тысячи неподтверждённых отправок не бывает; это потолок на случай сбоя. */
-    private static final int PENDING_SENDS_CAP = 500;
-
-    private record SentMessage(long chatId, long messageId) {}
-
-    private static final int SENT_MESSAGES_CAP = 512;
-
-    private final java.util.LinkedHashSet<SentMessage> sentMessages = new java.util.LinkedHashSet<>();
-
     public void rememberSent(long chatId, long messageId) {
-        if (chatId == 0 || messageId == 0) {
-            return;
-        }
-        SentMessage entry = new SentMessage(chatId, messageId);
-        synchronized (sentMessages) {
-            sentMessages.remove(entry);
-            sentMessages.add(entry);
-            while (sentMessages.size() > SENT_MESSAGES_CAP) {
-                var it = sentMessages.iterator();
-                it.next();
-                it.remove();
-            }
-        }
+        sent.rememberSent(chatId, messageId);
     }
 
     public boolean wasSentByMe(long chatId, long messageId) {
-        if (chatId == 0 || messageId == 0) {
-            return false;
-        }
-        synchronized (sentMessages) {
-            return sentMessages.contains(new SentMessage(chatId, messageId));
-        }
+        return sent.wasSentByMe(chatId, messageId);
     }
 
     public void onSendSucceeded(long temporaryId, long finalId) {
-        note(temporaryId, finalId);
+        sent.onSendSucceeded(temporaryId, finalId);
     }
 
     public void onSendSucceeded(long chatId, long temporaryId, long finalId) {
-        rememberSent(chatId, temporaryId);
-        rememberSent(chatId, finalId);
-        note(temporaryId, finalId);
+        sent.onSendSucceeded(chatId, temporaryId, finalId);
     }
 
     /** Отправка не удалась — знать об этом важнее, чем молча идти дальше. */
     public void onSendFailed(long temporaryId, String reason) {
-        log.warn("Сообщение не отправилось: {}", ru.rainedev.raine.core.ErrorNote.of(reason));
-        note(temporaryId, 0L);
-    }
-
-    /**
-     * Подтверждение приходит и тогда, когда настоящий номер никому не нужен, —
-     * запись тогда создаётся здесь и никем не забирается. Без чистки за неделю
-     * такая колода росла бы по числу отправленных сообщений.
-     */
-    private void note(long temporaryId, long finalId) {
-        pendingSends.computeIfAbsent(temporaryId, id -> new java.util.concurrent.CompletableFuture<>())
-                .complete(finalId);
-        if (pendingSends.size() > PENDING_SENDS_CAP) {
-            pendingSends.entrySet().removeIf(entry -> entry.getValue().isDone());
-        }
+        sent.onSendFailed(temporaryId, reason);
     }
 
     /**
@@ -956,23 +816,8 @@ public final class Telegram {
      * @return настоящий номер, 0 при неудачной отправке или временный, если не дождались
      */
     public long confirmedId(long temporaryId) {
-        var pending = pendingSends.computeIfAbsent(temporaryId, id -> new java.util.concurrent.CompletableFuture<>());
-        try {
-            return pending.get(SEND_CONFIRMATION_SECONDS, java.util.concurrent.TimeUnit.SECONDS);
-        } catch (java.util.concurrent.TimeoutException e) {
-            log.debug("Telegram не подтвердил отправку {} — беру временный номер", temporaryId);
-            return temporaryId;
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return temporaryId;
-        } catch (java.util.concurrent.ExecutionException e) {
-            return temporaryId;
-        } finally {
-            pendingSends.remove(temporaryId);
-        }
+        return sent.confirmedId(temporaryId);
     }
-
-    private static final int SEND_CONFIRMATION_SECONDS = 5;
 
     public Optional<TdApi.Message> message(long chatId, long messageId) {
         return messageCache.optional(messageKey(chatId, messageId), key -> askMessage(chatId, messageId));

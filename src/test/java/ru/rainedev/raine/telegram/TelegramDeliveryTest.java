@@ -17,7 +17,7 @@ class TelegramDeliveryTest {
 
     @Test
     void asyncFailureIsSanitizedAndConfirmsFailure() {
-        Logger logger = (Logger) LoggerFactory.getLogger(Telegram.class);
+        Logger logger = (Logger) LoggerFactory.getLogger(SentMessageTracker.class);
         ListAppender<ILoggingEvent> logs = new ListAppender<>();
         logs.start();
         logger.addAppender(logs);
