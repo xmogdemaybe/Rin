@@ -32,6 +32,10 @@ public final class TelegramMedia implements MediaDescriber {
      */
     private static final Path PREVIEW_DIR = Path.of(System.getProperty("java.io.tmpdir"), "raine-preview");
 
+    public static Path previewDir() {
+        return PREVIEW_DIR;
+    }
+
     private final Telegram telegram;
     /** Может не быть: зрение включают тумблером, а подпись истории читается и без него. */
     private final Vision vision;

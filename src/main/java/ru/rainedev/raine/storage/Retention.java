@@ -10,6 +10,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import ru.rainedev.raine.config.Config;
 import ru.rainedev.raine.llm.Transcript;
+import ru.rainedev.raine.vision.TelegramMedia;
 
 /**
  * Срок у того, что пишется впрок и больше никогда не нужно.
@@ -30,7 +31,8 @@ public final class Retention {
 
     /**
      * Папки под сроком — только то, что можно потерять и добыть заново: дампы
-     * запросов к модели, описания картинок, расшифровки и уже отданные голосовые.
+     * запросов к модели, описания картинок, расшифровки, уже отданные голосовые
+     * и временные превью медиа (`raine-preview`).
      * Дневник, отложенные разговоры и галерея снимков так не работают: их
      * перечитывают месяцами, а снимок из галереи она может послать и спустя
      * неделю. Описания стикеров (`data/stickers`) тоже вне срока: стикер
@@ -41,7 +43,8 @@ public final class Retention {
      */
     public static List<Path> targets(Config config) {
         return List.of(Transcript.directory(), config.vision().cacheDir(),
-                config.hearing().cacheDir(), config.voice().directory());
+                config.hearing().cacheDir(), config.voice().directory(),
+                TelegramMedia.previewDir());
     }
 
     /** Один проход по всем папкам под сроком. */

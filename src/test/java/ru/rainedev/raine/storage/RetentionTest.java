@@ -14,6 +14,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import ru.rainedev.raine.config.Config;
 import ru.rainedev.raine.llm.Transcript;
+import ru.rainedev.raine.vision.TelegramMedia;
 
 /**
  * Дампы разговоров с моделью, описания картинок и расшифровки голосовых
@@ -99,6 +100,7 @@ class RetentionTest {
         assertTrue(targets.contains(Path.of("cache/images")), "кэш описаний картинок");
         assertTrue(targets.contains(Path.of("cache/hearing")), "кэш услышанного");
         assertTrue(targets.contains(Path.of("data/voice_messages")), "записанные голосовые");
+        assertTrue(targets.contains(TelegramMedia.previewDir()), "временные превью медиа");
     }
 
     /**
