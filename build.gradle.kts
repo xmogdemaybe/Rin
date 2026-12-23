@@ -84,3 +84,82 @@ tasks.named<JavaExec>("run") {
 tasks.named<CreateStartScripts>("startScripts") {
     defaultJvmOpts = listOf("--enable-native-access=ALL-UNNAMED")
 }
+
+val checkFileLineLimit = tasks.register("checkFileLineLimit") {
+    group = "verification"
+    description = "Контролирует пороги строк: warn > 800, fail > 1200 (main и test)."
+    val rootDir = layout.projectDirectory.asFile
+    val javaFiles = fileTree("src/main/java") { include("**/*.java") } +
+            fileTree("src/test/java") { include("**/*.java") }
+    doLast {
+        val violations = mutableListOf<String>()
+        javaFiles.files.sortedBy { it.relativeTo(rootDir).invariantSeparatorsPath }.forEach { file ->
+            val relPath = file.relativeTo(rootDir).invariantSeparatorsPath
+            val lines = file.useLines(Charsets.UTF_8) { it.count() }
+            if (lines > 800) {
+                logger.warn("Превышен порог предупреждения ({} строк > 800): {}", lines, relPath)
+            }
+            if (lines > 1200) {
+                violations.add("$relPath ($lines строк > 1200)")
+            }
+        }
+        if (violations.isNotEmpty()) {
+            throw GradleException("Превышен лимит 1200 строк:\n" + violations.joinToString("\n"))
+        }
+    }
+}
+
+val checkConflictMarkers = tasks.register("checkConflictMarkers") {
+    group = "verification"
+    description = "Проверяет отсутствие незавершённых маркеров слияния в текстовых файлах без ложных срабатываний на Markdown Setext-заголовки."
+    val rootDir = layout.projectDirectory.asFile
+    val conflictCheckFiles = fileTree(rootDir) {
+        include(
+            "src/**/*.java",
+            "src/**/*.xml",
+            "docs/**/*.md",
+            "prompts-example/**/*.md",
+            ".github/**/*.yml",
+            ".github/**/*.yaml",
+            "*.kts",
+            "*.md",
+            "*.example",
+        )
+        exclude("build/**", ".gradle/**", ".git/**")
+    }
+    doLast {
+        val startMarker = Regex("^<{7}(\\s|$)")
+        val midMarker = Regex("^={7}(\\s|$)")
+        val endMarker = Regex("^>{7}(\\s|$)")
+        val violations = mutableListOf<String>()
+        conflictCheckFiles.files.sortedBy { it.relativeTo(rootDir).invariantSeparatorsPath }.forEach { file ->
+            val relPath = file.relativeTo(rootDir).invariantSeparatorsPath
+            val isMarkdown = file.extension.equals("md", ignoreCase = true)
+            var inConflict = false
+            file.useLines(Charsets.UTF_8) { lines ->
+                lines.forEachIndexed { idx, line ->
+                    when {
+                        startMarker.containsMatchIn(line) -> {
+                            inConflict = true
+                            violations.add("$relPath:${idx + 1}")
+                        }
+                        endMarker.containsMatchIn(line) -> {
+                            inConflict = false
+                            violations.add("$relPath:${idx + 1}")
+                        }
+                        midMarker.containsMatchIn(line) && (inConflict || !isMarkdown) -> {
+                            violations.add("$relPath:${idx + 1}")
+                        }
+                    }
+                }
+            }
+        }
+        if (violations.isNotEmpty()) {
+            throw GradleException("Обнаружены маркеры конфликта слияния:\n" + violations.joinToString("\n"))
+        }
+    }
+}
+
+tasks.named("check") {
+    dependsOn(checkFileLineLimit, checkConflictMarkers)
+}

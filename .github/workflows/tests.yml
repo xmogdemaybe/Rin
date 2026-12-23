@@ -2,7 +2,7 @@ name: Проверки
 
 on:
   push:
-    branches: [main]
+    branches: [main, master]
   pull_request:
   workflow_dispatch:
 
@@ -25,7 +25,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
 
       - name: Тесты
-        run: ./gradlew test --no-daemon
+        run: ./gradlew check --no-daemon
 
       # тесты, ходящие в сеть и тратящие токены, сюда не попадают:
       # они помечены тегом integration и требуют настоящих ключей
