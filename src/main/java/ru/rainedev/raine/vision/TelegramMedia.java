@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.BiFunction;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import org.slf4j.Logger;
@@ -25,9 +26,6 @@ public final class TelegramMedia implements MediaDescriber {
 
     private static final Logger log = LoggerFactory.getLogger(TelegramMedia.class);
 
-    /** Что видно, если историю достать не удалось. Текст читает модель, поэтому он английский. */
-    private static final String UNREACHABLE = "This story could not be opened — it may have expired or been hidden.";
-
     /**
      * Куда кладут заставку, присланную байтами вместе с сообщением: файл нужен
      * только как имя для кэша описания.
@@ -38,6 +36,7 @@ public final class TelegramMedia implements MediaDescriber {
     /** Может не быть: зрение включают тумблером, а подпись истории читается и без него. */
     private final Vision vision;
     private final Supplier<List<Message>> context;
+    private final StoryMediaDescriber stories;
 
     /** Слух самой модели: голосовые и кружки. Может не быть вовсе. */
     private ru.rainedev.raine.speech.ModelHearing hearing;
@@ -73,6 +72,7 @@ public final class TelegramMedia implements MediaDescriber {
         this.telegram = telegram;
         this.vision = vision;
         this.context = context;
+        this.stories = new StoryMediaDescriber(telegram, this::sees, this::onlyGlanceIn, this::look, this::watch);
     }
 
     /** Есть ли чем разглядывать картинки. Без этого файл хотя бы не качают. */
@@ -132,7 +132,7 @@ public final class TelegramMedia implements MediaDescriber {
         // «прослушано» должна падать не раньше, чем запись успели бы услышать
         long startedAt = System.currentTimeMillis();
         return switch (message.content) {
-            case TdApi.MessagePhoto photo -> look(largest(photo.photo), Vision.Kind.PHOTO);
+            case TdApi.MessagePhoto photo -> look(MediaHelpers.largest(photo.photo), Vision.Kind.PHOTO);
             case TdApi.MessageSticker sticker -> {
                 // запоминаем: без этого её нельзя ни сохранить, ни отправить
                 telegram.rememberSticker(sticker.sticker);
@@ -155,31 +155,19 @@ public final class TelegramMedia implements MediaDescriber {
             // картинки, где из видео не видно ничего
             case TdApi.MessageDocument document -> document.document == null ? "" : switch (kindOf(document)) {
                 case VIDEO -> watchOrGlance(message, Ladder.of(document.document), true);
-                case PHOTO -> look(fileOf(document.document.document), Vision.Kind.PHOTO);
+                case PHOTO -> look(MediaHelpers.fileOf(document.document.document), Vision.Kind.PHOTO);
                 default -> "";
             };
             // история в сообщение не вкладывается: в нём остаются только чат и номер,
             // а сама она живёт отдельно — без этого видно, что историю кидали,
             // а что в ней, нет
-            case TdApi.MessageStory shared -> sharedStory(message, shared);
+            case TdApi.MessageStory shared -> stories.sharedStory(message, shared);
             default -> "";
         };
     }
 
-    private String sharedStory(TdApi.Message message, TdApi.MessageStory shared) {
-        boolean onlyGlance = onlyGlanceIn(message);
-        return described(telegram.story(shared.storyPosterChatId, shared.storyId),
-                story -> describeStory(story, onlyGlance));
-    }
-
-    /**
-     * История могла протухнуть или быть скрытой, и пустая строка здесь хуже
-     * честного слова: пометка «[история]» остаётся, а содержимого нет — модель
-     * додумывает его сама и отвечает так, будто смотрела.
-     */
-    static String described(Optional<TdApi.Story> story,
-                            java.util.function.Function<TdApi.Story, String> seen) {
-        return story.map(seen).orElse(UNREACHABLE);
+    static String described(Optional<TdApi.Story> story, Function<TdApi.Story, String> seen) {
+        return StoryMediaDescriber.described(story, seen);
     }
 
     /**
@@ -187,7 +175,7 @@ public final class TelegramMedia implements MediaDescriber {
      * в отдельном объекте, поэтому смотрят и подписывают её по-своему.
      */
     public String describeStory(TdApi.Story story) {
-        return describeStory(story, false);
+        return stories.describeStory(story);
     }
 
     /**
@@ -195,7 +183,7 @@ public final class TelegramMedia implements MediaDescriber {
      *                   в каналах, где историй много на один день
      */
     public String describeStory(TdApi.Story story, boolean onlyGlance) {
-        return describeStory(story, onlyGlance, null);
+        return stories.describeStory(story, onlyGlance);
     }
 
     /**
@@ -207,204 +195,37 @@ public final class TelegramMedia implements MediaDescriber {
      * @param question на что именно смотреть; пусто — обычный пересказ
      */
     public String describeStory(TdApi.Story story, boolean onlyGlance, String question) {
-        // вслепую разбирать нечего, и жалобу на формат из пустоты не собрать:
-        // ролик цел, просто глаз нет — тогда остаются подпись и стикеры
-        String seen = sees() ? seen(story.content,
-                file -> look(file, Vision.Kind.PHOTO, question),
-                video -> storyVideo(video, onlyGlance,
-                        (file, sound) -> watch(file, sound, question),
-                        () -> glanceOf(video,
-                                (file, isStill) -> look(file, Vision.Kind.VIDEO, question, isStill)))) : "";
-        return storyBlock(story, loss(seen, story.content, sees()));
+        return stories.describeStory(story, onlyGlance, question);
     }
 
-    /** Файл был, ответа нет: модель отказалась смотреть или разбор не удался. */
-    private static final String NO_ANSWER =
-            "Looked at the picture and got no answer back — the vision model refused or the look failed. "
-                    + "Say you did not get to see it instead of describing it.";
-
-    /** История обещает картинку, а качать нечего: Telegram не прислал файл. */
-    private static final String NO_FILE =
-            "The story announced a picture but carried no file, so there was nothing to look at. "
-                    + "Say you did not get to see it instead of describing it.";
-
-    /**
-     * Пустота, которую нельзя оставить без слова: модель дописала бы её сама.
-     * <p>
-     * Причины разные — разная и фраза. Файла не оказалось — винить разбор нельзя;
-     * файл был, но ответа нет — тут отказ модели или сбой, и это другой разговор.
-     * <p>
-     * Иначе обходятся с историей, в которой смотреть было нечего: Telegram сам
-     * не разобрал её содержимое. Сбоя не было, и жалоба на него была бы такой же
-     * выдумкой, как дорисованный кот, — пустота здесь честнее. Вслепую тоже не
-     * жалуются: там картинку не звали вовсе.
-     * <p>
-     * Видно пакету: подстановку проверяют без зрения и без Telegram.
-     */
     static String loss(String seen, TdApi.StoryContent content, boolean hasEyes) {
-        if (!hasEyes || !wasPicture(content) || (seen != null && !seen.isBlank())) {
-            return seen;
-        }
-        return hasFile(content) ? NO_ANSWER : NO_FILE;
+        return StoryMediaDescriber.loss(seen, content, hasEyes);
     }
 
-    /** История, где смотреть было бы на что: фото или ролик. */
-    private static boolean wasPicture(TdApi.StoryContent content) {
-        return content instanceof TdApi.StoryContentPhoto || content instanceof TdApi.StoryContentVideo;
+    static String glanceOf(TdApi.StoryContentVideo content, BiFunction<Optional<Integer>, Boolean, String> still) {
+        return StoryMediaDescriber.glanceOf(content, still);
     }
 
-    /** Есть ли что скачивать: файл у фото, у ролика — основной или запасной поток. */
-    private static boolean hasFile(TdApi.StoryContent content) {
-        return switch (content) {
-            case TdApi.StoryContentPhoto photo -> largest(photo.photo).isPresent();
-            case TdApi.StoryContentVideo video ->
-                    !storyFile(video.video).isEmpty() || !storyFile(video.alternativeVideo).isEmpty();
-            case null, default -> false;
-        };
+    static String seen(TdApi.StoryContent content, Function<Optional<Integer>, String> look,
+                       Function<TdApi.StoryContentVideo, String> watch) {
+        return StoryMediaDescriber.seen(content, look, watch);
     }
 
-    /**
-     * Заставка ролика истории: один кадр вместо всего разбора.
-     * <p>
-     * Кадр помечают заставкой — по одному кадру о всём ролике не рассказывают,
-     * и модель не должна думать, что посмотрела его.
-     * <p>
-     * Видно пакету: и выбор файла, и пометку учат проверять без Telegram и без
-     * зрения.
-     *
-     * @param still    взгляд на кадр; вторым аргументом ему говорят, что это
-     *                 заставка, а не просмотренный ролик
-     */
-    static String glanceOf(TdApi.StoryContentVideo content,
-                           java.util.function.BiFunction<Optional<Integer>, Boolean, String> still) {
-        return content.video == null
-                ? ""
-                : still.apply(thumbnailOf(content.video.thumbnail), true);
+    static String storyVideo(TdApi.StoryContentVideo content, BiFunction<Optional<Integer>, Boolean, String> watch) {
+        return StoryMediaDescriber.storyVideo(content, watch);
     }
 
-    /**
-     * Что видно в истории: фото смотрят как фото, видео — как видео, а то, что
-     * Telegram сам разобрать не смог, остаётся подписью без картинки.
-     * Видно пакету: разбирать содержимое можно без Telegram и без зрения.
-     */
-    static String seen(TdApi.StoryContent content, java.util.function.Function<Optional<Integer>, String> look,
-                       java.util.function.Function<TdApi.StoryContentVideo, String> watch) {
-        return switch (content) {
-            case TdApi.StoryContentPhoto photo -> look.apply(largest(photo.photo));
-            case TdApi.StoryContentVideo video -> watch.apply(video);
-            case null, default -> "";
-        };
-    }
-
-    /**
-     * Ролик истории.
-     * <p>
-     * Анимация звука не имеет вовсе, а распознавание речи на тишине не молчит —
-     * оно выдумывает субтитры, и они ушли бы в разговор как услышанное.
-     * <p>
-     * Основной ролик бывает в HEVC, который нашему разборщику не по зубам:
-     * когда из него ничего не вышло, пробуют запасной — тот в H.264.
-     * Видно пакету: порядок проб учат без Telegram и без зрения.
-     *
-     * @param watch разбор файла: его номер и слушать ли звук
-     */
-    static String storyVideo(TdApi.StoryContentVideo content,
-                             java.util.function.BiFunction<Optional<Integer>, Boolean, String> watch) {
-        boolean withSound = content.video == null || !content.video.isAnimation;
-        String seen = watch.apply(storyFile(content.video), withSound);
-        return seen == null || seen.isBlank() ? watch.apply(storyFile(content.alternativeVideo), withSound) : seen;
-    }
-
-    /**
-     * Тот же ролик, но с решением, смотреть ли его целиком.
-     * <p>
-     * В канале историй на один день больше, чем сообщений в переписке, и каждая
-     * из них на покадровом разборе стоит обращения к зрению на каждый кадр.
-     * Видно пакету: правило учат проверять без Telegram и без зрения.
-     *
-     * @param onlyGlance довольствоваться заставкой, не трогая сам ролик
-     * @param watch      разбор файла: его номер и слушать ли звук
-     * @param glance     один кадр вместо разбора
-     */
     static String storyVideo(TdApi.StoryContentVideo content, boolean onlyGlance,
-                             java.util.function.BiFunction<Optional<Integer>, Boolean, String> watch,
-                             java.util.function.Supplier<String> glance) {
-        return storyVideo(content,
-                (file, withSound) -> watchOrGlance(onlyGlance, () -> watch.apply(file, withSound), glance));
+                             BiFunction<Optional<Integer>, Boolean, String> watch, Supplier<String> glance) {
+        return StoryMediaDescriber.storyVideo(content, onlyGlance, watch, glance);
     }
 
-    private static Optional<Integer> storyFile(TdApi.StoryVideo video) {
-        return fileOf(video == null ? null : video.video);
-    }
-
-    /**
-     * Подпись и стикеры — чужой текст, поэтому они уходят атрибутами: ни кавычек,
-     * ни попыток открыть свой блок внутри них не останется.
-     */
     static String storyBlock(TdApi.Story story, String seen) {
-        StringBuilder out = new StringBuilder("<story");
-        String caption = story.caption == null || story.caption.text == null ? "" : story.caption.text;
-        if (!caption.isBlank()) {
-            out.append(" caption=\"").append(Markup.attribute(caption)).append('"');
-        }
-        String attached = attached(story.areas);
-        if (!attached.isBlank()) {
-            out.append(" attached=\"").append(Markup.attribute(attached)).append('"');
-        }
-        return seen == null || seen.isBlank()
-                ? out.append(" />").toString()
-                : out.append(">\n").append(seen.strip()).append("\n</story>").toString();
+        return StoryMediaDescriber.storyBlock(story, seen);
     }
 
-    /**
-     * Стикеры на истории рисует сам клиент поверх картинки: ни в файле, ни в кадрах
-     * их нет. Ссылка, погода или репост поста видны только здесь.
-     * <p>
-     * Наполненность полей Telegram оставляет за собой, а слово «null» в описании
-     * читалось бы как часть содержания, поэтому при пустом значении называют
-     * только тип стикера.
-     */
     static String attached(TdApi.StoryArea[] areas) {
-        if (areas == null) {
-            return "";
-        }
-        List<String> noted = new ArrayList<>();
-        for (TdApi.StoryArea area : areas) {
-            if (area == null) {
-                continue;
-            }
-            switch (area.type) {
-                case TdApi.StoryAreaTypeLink link -> noted.add(withValue("ссылка", link.url));
-                case TdApi.StoryAreaTypeVenue venue ->
-                        noted.add(withValue("место", venue.venue == null ? null : venue.venue.title));
-                case TdApi.StoryAreaTypeWeather weather -> noted.add(withValue("погода",
-                        (weather.emoji == null ? "" : weather.emoji + " ") + "%.0f°".formatted(weather.temperature)));
-                case TdApi.StoryAreaTypeMessage ignored -> noted.add("репост сообщения из другого чата");
-                case TdApi.StoryAreaTypeSuggestedReaction reaction -> {
-                    String emoji = emojiOf(reaction.reactionType);
-                    noted.add(emoji.isBlank()
-                            ? "предложенная реакция (%d)".formatted(reaction.totalCount)
-                            : "предложенная реакция: %s (%d)".formatted(emoji, reaction.totalCount));
-                }
-                case TdApi.StoryAreaTypeUpgradedGift gift -> noted.add(withValue("подарок", gift.giftName));
-                // метка места: координаты, а не название — назвать её «местом»
-                // с заголовком было бы выдумкой
-                case TdApi.StoryAreaTypeLocation ignored -> noted.add("метка места по координатам");
-                // новых типов наклеек Telegram добавляет больше, чем успевает
-                // обновиться библиотека: молчание здесь честнее выдуманного имени
-                case null, default -> { }
-            }
-        }
-        return String.join("; ", noted);
-    }
-
-    /** Плашка без значения остаётся своим названием: «ссылка» честнее, чем «null». */
-    private static String withValue(String label, String value) {
-        return value == null || value.isBlank() ? label : label + ": " + value;
-    }
-
-    private static String emojiOf(TdApi.ReactionType type) {
-        return type instanceof TdApi.ReactionTypeEmoji emoji ? emoji.emoji : "";
+        return StoryMediaDescriber.attached(areas);
     }
 
     /**
@@ -419,8 +240,8 @@ public final class TelegramMedia implements MediaDescriber {
      * @param withSound слушать ли дорожку ролика
      */
     private String watchOrGlance(TdApi.Message message, Ladder ladder, boolean withSound) {
-        return watchOrGlance(onlyGlanceIn(message),
-                () -> firstSeen(ladder.videos(), stream -> watch(fileOf(stream), withSound)),
+        return MediaHelpers.watchOrGlance(onlyGlanceIn(message),
+                () -> firstSeen(ladder.videos(), stream -> watch(MediaHelpers.fileOf(stream), withSound)),
                 () -> glance(message, ladder.thumbnail(), ladder.mini()));
     }
 
@@ -436,8 +257,8 @@ public final class TelegramMedia implements MediaDescriber {
             return "";
         }
         Ladder ladder = Ladder.of(note);
-        return watchOrGlance(false,
-                () -> firstSeen(ladder.videos(), stream -> watch(fileOf(stream), false)),
+        return MediaHelpers.watchOrGlance(false,
+                () -> firstSeen(ladder.videos(), stream -> watch(MediaHelpers.fileOf(stream), false)),
                 () -> glance(message, ladder.thumbnail(), ladder.mini()),
                 "");
     }
@@ -462,35 +283,12 @@ public final class TelegramMedia implements MediaDescriber {
      * @param onlyGlance смотреть лишь на заставку, не трогая сам ролик
      */
     static String watchOrGlance(boolean onlyGlance, Supplier<String> watch, Supplier<String> glance) {
-        return watchOrGlance(onlyGlance, watch, glance, NOT_SUPPORTED);
+        return MediaHelpers.watchOrGlance(onlyGlance, watch, glance);
     }
 
-    /**
-     * @param whenNothing чем заменить пустоту: для ролика это жалоба на формат,
-     *                    а для кружка молчание — его всё равно услышали
-     */
     static String watchOrGlance(boolean onlyGlance, Supplier<String> watch, Supplier<String> glance,
                                 String whenNothing) {
-        if (onlyGlance) {
-            return atLeast(glance.get(), whenNothing);
-        }
-        String seen = watch.get();
-        if (!seen.isBlank()) {
-            return seen;
-        }
-        // формат не поддался разбору — хотя бы заставка
-        return atLeast(glance.get(), whenNothing);
-    }
-
-    /**
-     * Пустота в разметке выглядит так, будто вложения не было вовсе, поэтому
-     * пропущенное молча не оставляют.
-     */
-    private static final String NOT_SUPPORTED =
-            "<video description>\nThis media type is not supported\n</video>\n";
-
-    private static String atLeast(String seen, String whenNothing) {
-        return seen.isBlank() ? whenNothing : seen;
+        return MediaHelpers.watchOrGlance(onlyGlance, watch, glance, whenNothing);
     }
 
     /**
@@ -505,7 +303,7 @@ public final class TelegramMedia implements MediaDescriber {
         if (!sees()) {
             return "";   // без зрения и мелкую заставку незачем класть на диск
         }
-        String seen = look(thumbnailOf(thumbnail), Vision.Kind.VIDEO, null, true);
+        String seen = look(MediaHelpers.thumbnailOf(thumbnail), Vision.Kind.VIDEO, null, true);
         if (!seen.isBlank()) {
             return seen;
         }
@@ -623,10 +421,6 @@ public final class TelegramMedia implements MediaDescriber {
         } catch (RuntimeException e) {
             return false;   // чата не видно — значит, и не канал
         }
-    }
-
-    private static Optional<Integer> thumbnailOf(TdApi.Thumbnail thumbnail) {
-        return thumbnail == null ? Optional.empty() : fileOf(thumbnail.file);
     }
 
     /** Расширения, по которым видно, что внутри файла. */
@@ -779,7 +573,7 @@ public final class TelegramMedia implements MediaDescriber {
     }
 
     private Optional<Path> soundOf(TdApi.File file) {
-        return fileOf(file).flatMap(telegram::download);
+        return MediaHelpers.fileOf(file).flatMap(telegram::download);
     }
 
     /**
@@ -998,12 +792,12 @@ public final class TelegramMedia implements MediaDescriber {
             return Optional.empty();
         }
         if (sticker.format instanceof TdApi.StickerFormatWebp) {
-            Optional<Integer> main = fileOf(sticker.sticker);
+            Optional<Integer> main = MediaHelpers.fileOf(sticker.sticker);
             if (main.isPresent()) {
                 return main;
             }
         }
-        return thumbnailOf(sticker.thumbnail);
+        return MediaHelpers.thumbnailOf(sticker.thumbnail);
     }
 
     /** Картинки не нашлось: эмодзи — всё, что о стикере известно без глаз. */
@@ -1017,7 +811,7 @@ public final class TelegramMedia implements MediaDescriber {
         if (photo == null || photo.sizes == null || photo.sizes.length == 0) {
             return "";
         }
-        return look(fileOf(photo.sizes[photo.sizes.length - 1].photo), Vision.Kind.AVATAR);
+        return look(MediaHelpers.fileOf(photo.sizes[photo.sizes.length - 1].photo), Vision.Kind.AVATAR);
     }
 
     private String look(Optional<Integer> fileId, Vision.Kind kind) {
@@ -1048,17 +842,5 @@ public final class TelegramMedia implements MediaDescriber {
     /** Файл уже на руках: скачивать нечего, осталось только посмотреть. */
     private String lookAt(Path file, Vision.Kind kind, String question, boolean preview) {
         return vision.describe(file, kind, asking(context.get(), question), plain(question), preview);
-    }
-
-    /** Берём самый крупный вариант: мелкий превью модель толком не разглядит. */
-    private static Optional<Integer> largest(TdApi.Photo photo) {
-        if (photo == null || photo.sizes == null || photo.sizes.length == 0) {
-            return Optional.empty();
-        }
-        return fileOf(photo.sizes[photo.sizes.length - 1].photo);
-    }
-
-    private static Optional<Integer> fileOf(TdApi.File file) {
-        return file == null ? Optional.empty() : Optional.of(file.id);
     }
 }
