@@ -748,6 +748,35 @@ public final class StickerTools {
                 });
     }
 
+    private TdApi.Sticker findKnownSticker(long stickerId) {
+        synchronized (shelfLock) {
+            for (TdApi.Sticker sticker : saved) {
+                if (sticker.id == stickerId) {
+                    return sticker;
+                }
+            }
+            for (TdApi.Sticker sticker : pool) {
+                if (sticker.id == stickerId) {
+                    return sticker;
+                }
+            }
+            return null;
+        }
+    }
+
+    private Optional<Telegram.StickerRef> resolveSticker(long stickerId) {
+        Optional<Telegram.StickerRef> cached = telegram.sticker(stickerId);
+        if (cached.isPresent()) {
+            return cached;
+        }
+        TdApi.Sticker known = findKnownSticker(stickerId);
+        if (known == null) {
+            return Optional.empty();
+        }
+        telegram.rememberSticker(known);
+        return telegram.sticker(stickerId);
+    }
+
     /** Стикер вместо слов — иногда точнее любого текста. */
     public Tool send(long chatId) {
         return Tool.named("sticker_send")
@@ -777,7 +806,7 @@ public final class StickerTools {
                     // отправить можно всё, что ей известно: избранное, недавнее,
                     // открытый пак, присланный только что стикер. Проверка по одному
                     // избранному отсекала целые паки — а именно ими и пользуются
-                    java.util.Optional<Telegram.StickerRef> sticker = telegram.sticker(stickerId);
+                    java.util.Optional<Telegram.StickerRef> sticker = resolveSticker(stickerId);
                     if (sticker.isEmpty()) {
                         return Tool.Outcome.text("You don't have this sticker. Call sticker_list to see yours, "
                                 + "or sticker_pack to open a pack.");

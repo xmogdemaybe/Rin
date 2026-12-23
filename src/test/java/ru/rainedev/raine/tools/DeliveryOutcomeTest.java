@@ -13,6 +13,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -315,5 +316,54 @@ class DeliveryOutcomeTest {
                 JSON.createObjectNode().put("sticker_id", String.valueOf(stickerId)));
         assertEquals("Sticker sent.", ok.output());
         assertTrue(ok.replyDelivered());
+    }
+
+    @Test
+    void stickerSendRecoversShelfStickerEvictedFromCatalog() throws Exception {
+        TdApi.Sticker savedSticker = sticker(9001L);
+        TdApi.Sticker poolSticker = sticker(9002L);
+        Telegram telegram = telegram();
+        telegram.rememberSticker(savedSticker);
+        telegram.rememberSticker(poolSticker);
+
+        AtomicInteger seq = new AtomicInteger();
+        TelegramActions actions = (TelegramActions) Proxy.newProxyInstance(
+                TelegramActions.class.getClassLoader(), new Class<?>[] {TelegramActions.class},
+                (proxy, method, args) -> {
+                    if ("sendSticker".equals(method.getName())) {
+                        int n = seq.incrementAndGet();
+                        long tempId = -100L - n;
+                        telegram.onSendSucceeded(tempId, 500L + n);
+                        return tempId;
+                    }
+                    return null;
+                });
+        StickerTools stickers = new StickerTools(telegram, actions, null);
+        stickers.allowedTo(id -> true);
+        stickers.install(Map.of(), List.of(savedSticker), List.of(poolSticker), "", true, 1L, 1L);
+
+        // Вытесняем оба стикера из ограниченного LRU-кэша StickerCatalog (4096 записей)
+        for (int i = 0; i < 4097; i++) {
+            telegram.rememberSticker(sticker(10_000L + i));
+        }
+        assertTrue(telegram.sticker(savedSticker.id).isEmpty(), "saved-стикер должен быть вытеснен из LRU");
+        assertTrue(telegram.sticker(poolSticker.id).isEmpty(), "pool-стикер должен быть вытеснен из LRU");
+
+        Tool.Outcome savedOutcome = stickers.send(CHAT).callOutcome(
+                JSON.createObjectNode().put("sticker_id", String.valueOf(savedSticker.id)));
+        assertTrue(savedOutcome.replyDelivered(), "saved-стикер с полки должен отправиться после вытеснения: "
+                + savedOutcome.output());
+        assertEquals("Sticker sent.", savedOutcome.output());
+
+        Tool.Outcome poolOutcome = stickers.send(CHAT).callOutcome(
+                JSON.createObjectNode().put("sticker_id", String.valueOf(poolSticker.id)));
+        assertTrue(poolOutcome.replyDelivered(), "pool-стикер с полки должен отправиться после вытеснения: "
+                + poolOutcome.output());
+        assertEquals("Sticker sent.", poolOutcome.output());
+
+        Tool.Outcome unknown = stickers.send(CHAT).callOutcome(
+                JSON.createObjectNode().put("sticker_id", "999999"));
+        assertFalse(unknown.replyDelivered());
+        assertTrue(unknown.output().startsWith("You don't have this sticker."), unknown.output());
     }
 }

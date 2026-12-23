@@ -7,8 +7,11 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import it.tdlight.jni.TdApi;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -179,6 +182,25 @@ class StickerCatalogTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void failedPackLookupDoesNotOverwriteConcurrentlyCachedName() {
+        Map<Long, String> emptyResultMemo = Collections.synchronizedMap(new LinkedHashMap<>());
+        String fromEmpty = StickerCatalog.packName(emptyResultMemo, 42L, id -> {
+            emptyResultMemo.put(id, "real_pack");
+            return Optional.empty();
+        });
+        assertEquals("real_pack", fromEmpty);
+        assertEquals("real_pack", emptyResultMemo.get(42L));
+
+        Map<Long, String> throwingMemo = Collections.synchronizedMap(new LinkedHashMap<>());
+        String fromError = StickerCatalog.packName(throwingMemo, 42L, id -> {
+            throwingMemo.put(id, "real_pack");
+            throw new RuntimeException("временный сбой");
+        });
+        assertEquals("real_pack", fromError);
+        assertEquals("real_pack", throwingMemo.get(42L));
     }
 
     @Test

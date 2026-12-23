@@ -130,6 +130,10 @@ final class StickerCatalog {
         } catch (RuntimeException e) {
             log.debug("Пак {} не отозвался: {}", setId, e.getMessage());
         }
+        if (found.isEmpty()) {
+            String existing = memo.putIfAbsent(setId, "");
+            return existing != null ? existing : "";
+        }
         memo.put(setId, found);
         return found;
     }
