@@ -45,6 +45,8 @@ public final class AntiRepeat {
 
     /** Разговор каждого чата и поблажка, накопленная именно в нём. */
     private final LinkedHashMap<Long, Chat> chats = new LinkedHashMap<>(16, 0.75f, true);
+    /** Охраняет chats, Chat.spoken и Chat.indulgence; не удерживается на вызовах llm и rejectionPrompt. */
+    private final Object lock = new Object();
 
     public AntiRepeat(LlmClient llm, String rejectionPrompt) {
         this(llm, () -> rejectionPrompt);
@@ -70,35 +72,52 @@ public final class AntiRepeat {
         if (text == null || text.isBlank()) {
             return;
         }
-        Chat chat = chat(chatId);
         String key = normalize(text);
-        if (chat.spoken.containsKey(key)) {
-            return;
+        synchronized (lock) {
+            Chat existing = chats.get(chatId);
+            if (existing != null && existing.spoken.containsKey(key)) {
+                return;
+            }
         }
+        double[] vector;
         try {
-            chat.spoken.put(key, llm.embedding(text));
+            vector = llm.embedding(text);
         } catch (RuntimeException e) {
             log.debug("Не удалось запомнить сообщение для проверки на повтор: {}", e.getMessage());
+            return;
         }
-        forgetOldest(chat);
+        synchronized (lock) {
+            Chat chat = chat(chatId);
+            chat.spoken.putIfAbsent(key, vector);
+            forgetOldest(chat, limits);
+        }
     }
 
     /**
      * @throws LowQualityException если сказанное слишком похоже на уже сказанное
      */
     public void check(long chatId, String text) {
-        Chat chat = chat(chatId);
-        if (chat.spoken.isEmpty()) {
-            remember(chatId, text);
-            return;
+        boolean blank = text == null || text.isBlank();
+        String key = text == null ? null : normalize(text);
+        boolean verbatim = false;
+        synchronized (lock) {
+            Chat chat = chat(chatId);
+            if (chat.spoken.isEmpty()) {
+                if (blank) {
+                    return;
+                }
+            } else if (key != null && chat.spoken.containsKey(key)) {
+                // Дословный повтор уже отправленного — не перефраз, и поблажка для
+                // перефразованных слов как раз его и пропускала: схожесть равна 1.00,
+                // а порог после отказа поднимается выше. В чате это второй тот же текст.
+                verbatim = true;
+            }
         }
-
-        // Дословный повтор уже отправленного — не перефраз, и поблажка для
-        // перефразованных слов как раз его и пропускала: схожесть равна 1.00,
-        // а порог после отказа поднимается выше. В чате это второй тот же текст.
-        String key = normalize(text);
-        if (chat.spoken.containsKey(key)) {
-            refuse(chat, "повтор дословно сказанного", text, false);
+        if (verbatim) {
+            refuse("повтор дословно сказанного", text);
+        }
+        if (blank) {
+            return;
         }
 
         double[] target;
@@ -110,25 +129,43 @@ public final class AntiRepeat {
             return;
         }
 
-        double maxSimilarity = 0;
-        double sum = 0;
-        for (double[] previous : chat.spoken.values()) {
-            double similarity = Similarity.cosine(target, previous);
-            maxSimilarity = Math.max(maxSimilarity, similarity);
-            sum += similarity;
-        }
-        double avgSimilarity = sum / chat.spoken.size();
+        String refusalReason;
+        synchronized (lock) {
+            Chat chat = chat(chatId);
+            ru.rainedev.raine.config.Config.Repeat current = this.limits;
+            if (chat.spoken.isEmpty()) {
+                chat.spoken.put(key, target);
+                forgetOldest(chat, current);
+                return;
+            }
+            if (chat.spoken.containsKey(key)) {
+                // Дословный повтор не копит поблажку
+                refusalReason = "повтор дословно сказанного";
+            } else {
+                double maxSimilarity = 0;
+                double sum = 0;
+                for (double[] previous : chat.spoken.values()) {
+                    double similarity = Similarity.cosine(target, previous);
+                    maxSimilarity = Math.max(maxSimilarity, similarity);
+                    sum += similarity;
+                }
+                double avgSimilarity = sum / chat.spoken.size();
 
-        if (maxSimilarity > limits.triggerMax() + chat.indulgence) {
-            refuse(chat, "повтор сказанного ранее, схожесть %.2f".formatted(maxSimilarity), text, true);
+                if (maxSimilarity > current.triggerMax() + chat.indulgence) {
+                    chat.indulgence += INDULGENCE_STEP;
+                    refusalReason = "повтор сказанного ранее, схожесть %.2f".formatted(maxSimilarity);
+                } else if (avgSimilarity > current.triggerAvg() + chat.indulgence) {
+                    chat.indulgence += INDULGENCE_STEP;
+                    refusalReason = "хождение по кругу, средняя схожесть %.2f".formatted(avgSimilarity);
+                } else {
+                    chat.indulgence = 0;
+                    chat.spoken.put(key, target);
+                    forgetOldest(chat, current);
+                    return;
+                }
+            }
         }
-        if (avgSimilarity > limits.triggerAvg() + chat.indulgence) {
-            refuse(chat, "хождение по кругу, средняя схожесть %.2f".formatted(avgSimilarity), text, true);
-        }
-
-        chat.indulgence = 0;
-        chat.spoken.put(key, target);
-        forgetOldest(chat);
+        refuse(refusalReason, text);
     }
 
     /**
@@ -148,14 +185,7 @@ public final class AntiRepeat {
         return chat;
     }
 
-    /**
-     * @param indulges копить ли поблажку: у перефразированных слов есть шанс
-     *                 стать новыми, а у дословного повтора отправленного — нет.
-     */
-    private void refuse(Chat chat, String reason, String text, boolean indulges) {
-        if (indulges) {
-            chat.indulgence += INDULGENCE_STEP;
-        }
+    private void refuse(String reason, String text) {
         log.info("Отклонено как повтор: {}", reason);
         // без этих слов модель не знает, от чего именно её отвернули, и при
         // низкой температуре выдаёт ту же фразу ещё раз — за ещё один шаг
@@ -173,8 +203,8 @@ public final class AntiRepeat {
         return safe.length() <= QUOTE_LIMIT ? safe : safe.substring(0, QUOTE_LIMIT) + "…";
     }
 
-    private void forgetOldest(Chat chat) {
-        while (chat.spoken.size() > limits.maxHistory()) {
+    private void forgetOldest(Chat chat, ru.rainedev.raine.config.Config.Repeat current) {
+        while (chat.spoken.size() > current.maxHistory()) {
             chat.spoken.remove(chat.spoken.keySet().iterator().next());
         }
     }
