@@ -120,4 +120,36 @@ class PcmTest {
     void emptySoundSurvives() {
         assertEquals(0, Pcm.resample(new short[0], 44_100, 16_000).length);
     }
+
+    @Test
+    void trimTrailingSilenceKeepsNaturalTail() {
+        int rate = 16_000;
+        short[] samples = new short[rate * 2]; // 2 с
+        for (int i = 0; i < 4_000; i++) {
+            samples[i] = 2000;
+        }
+        // тишина с небольшим шумом ниже порога 256
+        for (int i = 4_000; i < samples.length; i++) {
+            samples[i] = (short) (i % 2 == 0 ? 120 : -120);
+        }
+
+        short[] trimmed = Pcm.trimTrailingSilence(samples, rate);
+
+        int expectedTail = rate / 5; // 200 мс
+        assertEquals(4_000 + expectedTail, trimmed.length);
+    }
+
+    @Test
+    void trimTrailingSilenceLeavesNonSilentAndAllSilentIntact() {
+        int rate = 16_000;
+        short[] loudAtEnd = new short[1_000];
+        loudAtEnd[950] = -300;
+        assertEquals(loudAtEnd, Pcm.trimTrailingSilence(loudAtEnd, rate));
+
+        short[] allSilence = new short[5_000];
+        assertEquals(allSilence, Pcm.trimTrailingSilence(allSilence, rate));
+
+        short[] empty = new short[0];
+        assertEquals(empty, Pcm.trimTrailingSilence(empty, rate));
+    }
 }

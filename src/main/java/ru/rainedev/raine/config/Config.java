@@ -2,6 +2,7 @@ package ru.rainedev.raine.config;
 
 import java.nio.file.Path;
 import java.util.List;
+import ru.rainedev.raine.speech.VoiceGenerator;
 
 /**
  * Настройки бота. Читаются из config.properties рядом с проектом,
@@ -450,12 +451,17 @@ public record Config(
     }
 
     private static Voice readVoice(Settings s) {
+        String llmBaseUrl = s.require("llm_base_url", "адрес модели");
+        String llmApiKey = s.require("llm_api_key", "ключ модели");
+        String explicitBaseUrl = s.inherit("voice_base_url", "", "адрес синтеза речи");
+        boolean explicitLoopback = !explicitBaseUrl.isBlank() && VoiceGenerator.isLoopbackUrl(explicitBaseUrl);
+        String voiceBaseUrl = explicitBaseUrl.isBlank() ? llmBaseUrl : explicitBaseUrl;
+        // Явный loopback-адрес с пустым ключом не наследует облачный llm_api_key
+        String voiceApiKey = s.inherit("voice_api_key", explicitLoopback ? "" : llmApiKey, "ключ синтеза речи");
         return new Voice(
                 s.flag("voice_enabled", true, "может ли записывать голосовые"),
-                s.inherit("voice_base_url", s.require("llm_base_url", "адрес модели"),
-                        "адрес синтеза речи"),
-                s.inherit("voice_api_key", s.require("llm_api_key", "ключ модели"),
-                        "ключ синтеза речи"),
+                voiceBaseUrl,
+                voiceApiKey,
                 s.get("voice_model", "google/gemini-3.1-flash-tts-preview", "модель синтеза речи"),
                 s.get("voice_name", "Leda", "голос"),
                 s.get("voice_language", "ru", "язык речи: без него синтез угадывает его по тексту"),

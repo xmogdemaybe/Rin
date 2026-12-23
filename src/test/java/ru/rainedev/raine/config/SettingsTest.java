@@ -207,4 +207,33 @@ class SettingsTest {
         assertEquals(java.time.LocalTime.of(23, 30), settings.time("when", "00:00", ""));
         assertEquals(Path.of("data/diary"), settings.path("where", "fallback", ""));
     }
+
+    @Test
+    void explicitLoopbackVoiceBaseUrlDoesNotInheritLlmApiKey(@TempDir Path dir) throws IOException {
+        Path loopback = fileWith(dir, """
+                api_id=1
+                api_hash=hash
+                phone=+70000000000
+                llm_base_url=https://cloud.example/v1/
+                llm_model=test-model
+                llm_api_key=cloud-secret
+                voice_base_url=http://127.0.0.1:8080/v1/
+                voice_api_key=
+                """);
+        Config localConfig = Config.load(loopback);
+        assertEquals("", localConfig.voice().apiKey());
+
+        Path inherited = fileWith(dir, """
+                api_id=1
+                api_hash=hash
+                phone=+70000000000
+                llm_base_url=https://cloud.example/v1/
+                llm_model=test-model
+                llm_api_key=cloud-secret
+                voice_base_url=
+                voice_api_key=
+                """);
+        Config inheritedConfig = Config.load(inherited);
+        assertEquals("cloud-secret", inheritedConfig.voice().apiKey());
+    }
 }

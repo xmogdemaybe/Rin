@@ -2,6 +2,7 @@ package ru.rainedev.raine.speech;
 
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.Arrays;
 
 /**
  * Мелкая работа с сырым звуком: развернуть байты в отсчёты, свести каналы
@@ -22,7 +23,32 @@ public final class Pcm {
     /** На столько долей делится расстояние между соседними отсчётами. */
     private static final int PHASES = 512;
 
+    /** Порог тишины (~-42 dBFS) для обрезки пустого хвоста речи. */
+    private static final int SILENCE_THRESHOLD = 256;
+
     private Pcm() {}
+
+    /** Обрезает хвостовую тишину, оставляя 200 мс после последнего слышимого отсчёта. */
+    public static short[] trimTrailingSilence(short[] samples, int sampleRate) {
+        if (samples == null || samples.length == 0) {
+            return samples;
+        }
+        int lastLoud = -1;
+        for (int i = samples.length - 1; i >= 0; i--) {
+            if (Math.abs(samples[i]) > SILENCE_THRESHOLD) {
+                lastLoud = i;
+                break;
+            }
+        }
+        if (lastLoud < 0) {
+            return samples;
+        }
+        long keep = (long) lastLoud + 1L + Math.max(1, sampleRate / 5);
+        if (keep >= samples.length) {
+            return samples;
+        }
+        return Arrays.copyOf(samples, (int) keep);
+    }
 
     /** Байты 16 бит со знаком — в отсчёты. */
     public static short[] fromBytes(byte[] pcm, ByteOrder order) {
