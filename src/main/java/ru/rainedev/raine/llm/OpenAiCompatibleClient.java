@@ -636,7 +636,7 @@ public final class OpenAiCompatibleClient implements LlmClient {
             log.warn("Эндпоинт потребовал thought_signature — повторяю с маркером импортированной истории");
             return new Recovery(fallback, retryPrimary, attempt - 1);
         }
-        if (!fallback && status == 400 && !providerUnsupported
+        if (!fallback && status == 400
                 && body.has("provider") && unsupportedProvider(responseBody)) {
             providerUnsupported = true;
             log.warn("Эндпоинт отверг поле provider — повторяю без маршрутизации провайдеров");

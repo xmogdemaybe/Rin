@@ -97,16 +97,14 @@ public final class AntiRepeat {
      * @throws LowQualityException если сказанное слишком похоже на уже сказанное
      */
     public void check(long chatId, String text) {
-        boolean blank = text == null || text.isBlank();
-        String key = text == null ? null : normalize(text);
+        if (text == null || text.isBlank()) {
+            return;
+        }
+        String key = normalize(text);
         boolean verbatim = false;
         synchronized (lock) {
             Chat chat = chat(chatId);
-            if (chat.spoken.isEmpty()) {
-                if (blank) {
-                    return;
-                }
-            } else if (key != null && chat.spoken.containsKey(key)) {
+            if (!chat.spoken.isEmpty() && chat.spoken.containsKey(key)) {
                 // Дословный повтор уже отправленного — не перефраз, и поблажка для
                 // перефразованных слов как раз его и пропускала: схожесть равна 1.00,
                 // а порог после отказа поднимается выше. В чате это второй тот же текст.
@@ -115,9 +113,6 @@ public final class AntiRepeat {
         }
         if (verbatim) {
             refuse("повтор дословно сказанного", text);
-        }
-        if (blank) {
-            return;
         }
 
         double[] target;
@@ -204,7 +199,8 @@ public final class AntiRepeat {
     }
 
     private void forgetOldest(Chat chat, ru.rainedev.raine.config.Config.Repeat current) {
-        while (chat.spoken.size() > current.maxHistory()) {
+        int limit = Math.max(0, current.maxHistory());
+        while (chat.spoken.size() > limit) {
             chat.spoken.remove(chat.spoken.keySet().iterator().next());
         }
     }

@@ -53,31 +53,35 @@ class CoreConcurrencyTest {
             }
         });
 
-        assertTrue(enteredEnqueue.await(5, TimeUnit.SECONDS), "releaseStranded не дошёл до enqueue");
-
-        CountDownLatch discardStarted = new CountDownLatch(1);
         AtomicBoolean discardFinished = new AtomicBoolean(false);
-        Thread discarder = Thread.ofPlatform().start(() -> {
-            try {
-                discardStarted.countDown();
-                stranded.discardMatching(tag,
-                        () -> queue.removeIf(notification -> notification.text().contains(tag)));
-                discardFinished.set(true);
-            } catch (Throwable t) {
-                failure.compareAndSet(null, t);
+        Thread discarder;
+        try {
+            assertTrue(enteredEnqueue.await(5, TimeUnit.SECONDS), "releaseStranded не дошёл до enqueue");
+
+            CountDownLatch discardStarted = new CountDownLatch(1);
+            discarder = Thread.ofPlatform().start(() -> {
+                try {
+                    discardStarted.countDown();
+                    stranded.discardMatching(tag,
+                            () -> queue.removeIf(notification -> notification.text().contains(tag)));
+                    discardFinished.set(true);
+                } catch (Throwable t) {
+                    failure.compareAndSet(null, t);
+                }
+            });
+
+            assertTrue(discardStarted.await(5, TimeUnit.SECONDS));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (discarder.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                Thread.onSpinWait();
             }
-        });
-
-        assertTrue(discardStarted.await(5, TimeUnit.SECONDS));
-        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
-        while (discarder.getState() != Thread.State.BLOCKED && System.nanoTime() < deadline) {
-            Thread.onSpinWait();
+            Thread.State state = discarder.getState();
+            assertEquals(Thread.State.BLOCKED, state,
+                    "discardMatching должен ждать освобождения strandedLock");
+            assertFalse(discardFinished.get());
+        } finally {
+            allowFinish.countDown();
         }
-        assertEquals(Thread.State.BLOCKED, discarder.getState(),
-                "discardMatching должен ждать освобождения strandedLock");
-        assertFalse(discardFinished.get());
-
-        allowFinish.countDown();
         releaser.join(5_000);
         discarder.join(5_000);
 

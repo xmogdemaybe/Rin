@@ -25,8 +25,16 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Flow;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import javax.net.ssl.SSLSession;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -59,6 +67,17 @@ class GoogleEndpointCompatibilityTest {
     private final Queue<Integer> codes = new ArrayDeque<>();
     private String error = "{\"error\":{\"message\":\"endpoint error\"}}";
     private String success = SUCCESS;
+    private Path previousTranscriptDir;
+
+    @BeforeEach
+    void saveTranscriptDir() {
+        previousTranscriptDir = Transcript.directory();
+    }
+
+    @AfterEach
+    void restoreTranscriptDir() {
+        Transcript.directory(previousTranscriptDir);
+    }
 
     private OpenAiCompatibleClient client(String baseConfig, String extra) throws IOException {
         Transcript.directory(dir.resolve("transcript"));
@@ -199,6 +218,55 @@ class GoogleEndpointCompatibilityTest {
                 () -> client.describeImage("vision", "system", "context", new byte[]{1}));
         assertThrows(LlmFailure.class, () -> client.embedding("memory"));
         assertEquals(1, requests.size(), "общий эндпоинт должен блокировать зрение и эмбеддинги без сетевых вызовов");
+    }
+
+    @Test
+    void concurrentInitialRequestsWithRejectedProviderBothRecover() throws Exception {
+        Transcript.directory(dir.resolve("transcript"));
+        Path file = dir.resolve("config.properties");
+        Files.writeString(file, MINIMAL + "llm_provider_only=google\n");
+        Config config = Config.load(file);
+
+        String providerError = """
+                [{"error":{"code":400,"message":"Invalid JSON payload received. Unknown name \\"provider\\": Cannot find field.","status":"INVALID_ARGUMENT"}}]
+                """;
+        CountDownLatch initialWithProvider = new CountDownLatch(2);
+        CountDownLatch firstRetried = new CountDownLatch(1);
+        AtomicInteger initialCalls = new AtomicInteger();
+        OpenAiCompatibleClient client = new OpenAiCompatibleClient(config, request -> {
+            JsonNode body = mapper.readTree(bodyOf(request));
+            if (body.has("provider")) {
+                int order = initialCalls.incrementAndGet();
+                initialWithProvider.countDown();
+                try {
+                    if (!initialWithProvider.await(5, TimeUnit.SECONDS)) {
+                        throw new AssertionError("Оба начальных запроса должны уйти с полем provider");
+                    }
+                    if (order == 2 && !firstRetried.await(5, TimeUnit.SECONDS)) {
+                        throw new AssertionError("Первый поток должен повторить запрос без provider");
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+                return new Reply(400, providerError, request, HttpHeaders.of(Map.of(), (a, b) -> true));
+            }
+            firstRetried.countDown();
+            return new Reply(200, SUCCESS, request, HttpHeaders.of(Map.of(), (a, b) -> true));
+        }, ignored -> {});
+
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<ChatResponse> first = pool.submit(
+                    () -> client.chat("system", List.of(Message.user("first")), null));
+            Future<ChatResponse> second = pool.submit(
+                    () -> client.chat("system", List.of(Message.user("second")), null));
+
+            assertEquals("ok", first.get(10, TimeUnit.SECONDS).text());
+            assertEquals("ok", second.get(10, TimeUnit.SECONDS).text());
+        } finally {
+            pool.shutdownNow();
+        }
     }
 
     private List<String> models() {

@@ -1,6 +1,7 @@
 package ru.rainedev.raine.tools;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -189,6 +190,28 @@ class AntiRepeatConcurrencyTest {
             releaseSlow.countDown();
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void blankCheckDoesNotAllocateOrEvictExistingChats() {
+        LlmClient llm = new StubLlmClient() {
+            @Override
+            public double[] embedding(String input) {
+                return new double[] {1, 0, 0};
+            }
+        };
+        AntiRepeat antiRepeat = new AntiRepeat(llm, "ты повторяешься");
+
+        antiRepeat.remember(1L, "первая фраза");
+        for (long chatId = 2L; chatId <= AntiRepeat.MAX_CHATS; chatId++) {
+            antiRepeat.remember(chatId, "фраза-" + chatId);
+        }
+
+        antiRepeat.check(999L, "   ");
+        antiRepeat.check(1000L, null);
+
+        assertThrows(RepeatRejectedException.class, () -> antiRepeat.check(1L, "первая фраза"),
+                "Пустые проверки по новым чатам не должны вытеснять существующий чат из LRU");
     }
 
     private abstract static class StubLlmClient implements LlmClient {
