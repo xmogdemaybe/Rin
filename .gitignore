@@ -18,3 +18,12 @@ cache/
 
 # всё, что появляется при работе: сессия, память, скачанные вложения
 *.log
+
+# локальные планы аудита, заметки и baseline (проектная документация в docs/ отслеживается)
+PRE_SPLIT_BASELINE.md
+docs/AGENTS_AUDIT_PLAN.md
+docs/GIT_BRANCH_FLOW.md
+docs/RIN_CONTEXT_FOR_AI.md
+docs/RIN_FEATURES_PLAN.md
+docs/RIN_OPTIMIZATION_PLAN(1).md
+docs/chat-audit-notes.md
