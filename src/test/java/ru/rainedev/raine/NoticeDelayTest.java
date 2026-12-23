@@ -10,7 +10,7 @@ import java.util.List;
 import java.util.Random;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
-import ru.rainedev.raine.RaineApp.NoticeLane;
+import ru.rainedev.raine.IncomingRouter.NoticeLane;
 import ru.rainedev.raine.config.Config;
 
 /**
