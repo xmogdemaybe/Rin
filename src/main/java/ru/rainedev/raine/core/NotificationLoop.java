@@ -357,9 +357,15 @@ public final class NotificationLoop {
         try {
             runUntilStopped();
         } finally {
+            // снимаем флаг прерывания на время возврата отложенных чатов,
+            // чтобы ожидание ответа TDLib не сорвалось сразу
+            boolean interrupted = Thread.interrupted();
             try {
                 abandonAllStranded("бот остановился");
             } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
                 stopped.countDown();
             }
         }

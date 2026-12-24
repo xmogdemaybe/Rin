@@ -13,7 +13,6 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import ru.rainedev.raine.llm.ChatResponse;
@@ -88,14 +87,12 @@ class GracefulStopTest {
     }
 
     private static NotificationLoop loopWithStrandedNotification(CountDownLatch parked, AtomicBoolean throwFatal) {
-        AtomicInteger attempts = new AtomicInteger();
         LlmClient llm = new LlmClient() {
             @Override
             public ChatResponse chat(String systemPrompt, List<Message> history, JsonNode tools) {
                 if (throwFatal.get()) {
                     throw new IllegalStateException("FROZEN_METHOD_INVALID");
                 }
-                attempts.incrementAndGet();
                 throw new UncheckedIOException(new IOException("сеть недоступна"));
             }
 
@@ -176,17 +173,11 @@ class GracefulStopTest {
         AtomicBoolean drainFinished = new AtomicBoolean(false);
         loop.backToUnread(notification -> {
             enteredDrain.countDown();
-            // флаг прерывания уже выставлен, поэтому временно снимаем его, чтобы дождаться сигнала теста
-            boolean wasInterrupted = Thread.interrupted();
             try {
                 assertTrue(allowDrain.await(5, TimeUnit.SECONDS), "разрешение на завершение дренажа не пришло");
             } catch (InterruptedException e) {
-                wasInterrupted = true;
+                Thread.currentThread().interrupt();
                 throw new IllegalStateException(e);
-            } finally {
-                if (wasInterrupted) {
-                    Thread.currentThread().interrupt();
-                }
             }
             drainFinished.set(true);
         });
@@ -215,19 +206,16 @@ class GracefulStopTest {
         CountDownLatch enteredDrain = new CountDownLatch(1);
         CountDownLatch allowDrain = new CountDownLatch(1);
         AtomicBoolean drainFinished = new AtomicBoolean(false);
+        AtomicBoolean interruptedDuringDrain = new AtomicBoolean(true);
         loop.backToUnread(notification -> {
+            // цикл должен снять флаг прерывания на время возврата отложенных чатов
+            interruptedDuringDrain.set(Thread.currentThread().isInterrupted());
             enteredDrain.countDown();
-            // флаг прерывания уже выставлен, поэтому временно снимаем его, чтобы дождаться сигнала теста
-            boolean wasInterrupted = Thread.interrupted();
             try {
                 assertTrue(allowDrain.await(5, TimeUnit.SECONDS), "разрешение на завершение дренажа не пришло");
             } catch (InterruptedException e) {
-                wasInterrupted = true;
+                Thread.currentThread().interrupt();
                 throw new IllegalStateException(e);
-            } finally {
-                if (wasInterrupted) {
-                    Thread.currentThread().interrupt();
-                }
             }
             drainFinished.set(true);
         });
@@ -238,6 +226,8 @@ class GracefulStopTest {
 
         brain.interrupt();
         assertTrue(enteredDrain.await(5, TimeUnit.SECONDS), "при прерывании должен начаться возврат отложенных чатов");
+        assertFalse(interruptedDuringDrain.get(),
+                "во время возврата отложенных чатов флаг прерывания должен быть снят");
         assertFalse(loop.awaitStopped(Duration.ofMillis(100)),
                 "awaitStopped не должен возвращаться до окончания abandonAllStranded");
         assertFalse(drainFinished.get());

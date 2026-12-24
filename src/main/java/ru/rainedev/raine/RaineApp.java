@@ -5,9 +5,11 @@ import it.tdlight.client.SimpleTelegramClient;
 import it.tdlight.client.SimpleTelegramClientBuilder;
 import it.tdlight.jni.TdApi;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import ru.rainedev.raine.config.Config;
@@ -66,7 +68,7 @@ public final class RaineApp implements AutoCloseable {
     private final Stories stories = new Stories();
 
     /** Правки в config.properties подхватываются на ходу — как и промпты. */
-    private ru.rainedev.raine.config.LiveConfig settings;
+    private volatile ru.rainedev.raine.config.LiveConfig settings;
 
     /** Перенести разговор в память. Зовётся при переполнении и при остановке. */
     private java.util.function.Consumer<String> rememberConversation = why -> { };
@@ -74,10 +76,8 @@ public final class RaineApp implements AutoCloseable {
     /** Разговоры, которые не удалось пересказать: сеть отвалилась не вовремя. */
     private ru.rainedev.raine.memory.PendingConversations pending;
 
-    private final java.util.concurrent.atomic.AtomicBoolean closing =
-            new java.util.concurrent.atomic.AtomicBoolean();
-    private final java.util.concurrent.atomic.AtomicBoolean fatalStopTriggered =
-            new java.util.concurrent.atomic.AtomicBoolean();
+    private final CloseGate closeGate = new CloseGate();
+    private final AtomicBoolean fatalStopTriggered = new AtomicBoolean();
 
     /**
      * Всё это создаётся в {@link #start()}, а читается потоком обновлений
@@ -87,14 +87,14 @@ public final class RaineApp implements AutoCloseable {
     private volatile Telegram telegram;
     private volatile TelegramTools tools;
     private volatile NotificationLoop loop;
-    private Thread brain;
+    private volatile Thread brain;
     private Rest rest;
     private Goodnights goodnights;
     private CharacterGrowth growth;
     private TelegramMedia telegramMedia;
     private Vision vision;
     private volatile Lockdown lockdown;
-    private TelegramActions actions;
+    private volatile TelegramActions actions;
     private ru.rainedev.raine.core.Surroundings around;
     private final java.util.Random random = new java.util.Random();
 
@@ -110,7 +110,7 @@ public final class RaineApp implements AutoCloseable {
     private final IncomingRouter router;
 
     /** Просроченное временное убирается по ходу дня: процесс живёт неделями без перезапуска. */
-    private ScheduledExecutorService sweeper;
+    private volatile ScheduledExecutorService sweeper;
 
     public RaineApp(SimpleTelegramClientBuilder builder,
                     SimpleAuthenticationSupplier<?> authentication,
@@ -120,11 +120,13 @@ public final class RaineApp implements AutoCloseable {
         // после заморозки аккаунта продолжать нельзя: каждая следующая попытка
         // только копит отказы
         ru.rainedev.raine.core.Fatal.handler(error -> {
-            log.error("Останавливаюсь: учётная запись недоступна");
-            if (closing.get()) {
+            if (closeGate.isClosing()) {
                 return;
             }
-            triggerFatalStop(fatalStopTriggered, this::stopEverything);
+            triggerFatalStop(fatalStopTriggered, () -> {
+                log.error("Останавливаюсь: учётная запись недоступна");
+                stopEverything();
+            });
         });
         builder.addUpdateHandler(TdApi.UpdateAuthorizationState.class, router::onAuthorizationState);
         builder.addUpdateHandler(TdApi.UpdateConnectionState.class, router::onConnectionState);
@@ -883,7 +885,38 @@ public final class RaineApp implements AutoCloseable {
         };
     }
 
-    static void triggerFatalStop(java.util.concurrent.atomic.AtomicBoolean triggered, Runnable stopAction) {
+    /** Выполняет закрытие ровно один раз; параллельные вызывающие ждут его завершения. */
+    static final class CloseGate {
+        private final AtomicBoolean closing = new AtomicBoolean();
+        private final CountDownLatch closed = new CountDownLatch(1);
+        private volatile Thread closer;
+
+        boolean isClosing() {
+            return closing.get();
+        }
+
+        void runOnce(Runnable action) {
+            if (!closing.compareAndSet(false, true)) {
+                if (Thread.currentThread() == closer) {
+                    return;   // повторный вход того же потока не должен блокировать сам себя
+                }
+                try {
+                    closed.await();
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                return;
+            }
+            closer = Thread.currentThread();
+            try {
+                action.run();
+            } finally {
+                closed.countDown();
+            }
+        }
+    }
+
+    static void triggerFatalStop(AtomicBoolean triggered, Runnable stopAction) {
         if (!triggered.compareAndSet(false, true)) {
             return;
         }
@@ -907,60 +940,67 @@ public final class RaineApp implements AutoCloseable {
      */
     @Override
     public void close() throws Exception {
-        if (!closing.compareAndSet(false, true)) {
-            return;   // остановка может прийти и сигналом, и из main разом
-        }
-        log.info("Останавливаюсь. Дайте время сохранить разговор");
+        java.util.concurrent.atomic.AtomicReference<Exception> failure =
+                new java.util.concurrent.atomic.AtomicReference<>();
+        closeGate.runOnce(() -> {
+            log.info("Останавливаюсь. Дайте время сохранить разговор");
 
-        if (settings != null) {
-            settings.close();
-        }
-        if (sweeper != null) {
-            sweeper.shutdownNow();
-        }
-        if (spontaneity != null) {
-            spontaneity.close();   // новых порывов не заводим
-        }
-        if (channelImpulse != null) {
-            channelImpulse.close();
-        }
-        // недоданные уведомления не догоняем: чат остаётся непрочитанным, и его
-        // найдёт догон при следующем запуске
-        router.closeNotices();
-        if (loop != null) {
-            loop.stop();
-            if (!loop.awaitStopped(SHUTDOWN_GRACE)) {
-                // поток цикла ещё доделывает ход: лезть в его историю из этого
-                // потока нельзя, и разговор подождёт столько, сколько ему нужно
-                log.warn("Ход не успел закончиться за {} — память перенесёт сам цикл", SHUTDOWN_GRACE);
+            if (settings != null) {
+                settings.close();
             }
-        }
-        // прощаемся с Telegram, только если он ещё слушает: он закрывается сам
-        // и своим чередом, а вызов в закрывающийся клиент повисает надолго
-        if (!router.isTelegramClosing()) {
-            if (tools != null) {
-                tools.closeOpened();   // выходим из чатов, а не бросаем их открытыми
+            if (sweeper != null) {
+                sweeper.shutdownNow();
             }
-            if (actions != null) {
-                actions.setOnline(false);
+            if (spontaneity != null) {
+                spontaneity.close();   // новых порывов не заводим
             }
-        } else {
-            log.debug("Telegram уже закрывается — прощаться через него не буду");
-        }
-        if (brain != null) {
-            brain.interrupt();
-        }
-        // если Telegram закрывается сам, ждать от него подтверждения бессмысленно:
-        // ответа не будет, а ожидание длится полторы минуты на пустом месте
-        if (router.isTelegramClosing()) {
-            log.debug("Telegram закрывается сам — подтверждения не жду");
-        } else {
-            try {
-                client.close();
-            } catch (RuntimeException e) {
-                log.debug("Telegram закрылся не попрощавшись: {}", e.getClass().getSimpleName());
+            if (channelImpulse != null) {
+                channelImpulse.close();
             }
+            // недоданные уведомления не догоняем: чат остаётся непрочитанным, и его
+            // найдёт догон при следующем запуске
+            router.closeNotices();
+            if (loop != null) {
+                loop.stop();
+                if (!loop.awaitStopped(SHUTDOWN_GRACE)) {
+                    // поток цикла ещё доделывает ход: лезть в его историю из этого
+                    // потока нельзя, и разговор подождёт столько, сколько ему нужно
+                    log.warn("Ход не успел закончиться за {} — память перенесёт сам цикл", SHUTDOWN_GRACE);
+                }
+            }
+            // прощаемся с Telegram, только если он ещё слушает: он закрывается сам
+            // и своим чередом, а вызов в закрывающийся клиент повисает надолго
+            if (!router.isTelegramClosing()) {
+                if (tools != null) {
+                    tools.closeOpened();   // выходим из чатов, а не бросаем их открытыми
+                }
+                if (actions != null) {
+                    actions.setOnline(false);
+                }
+            } else {
+                log.debug("Telegram уже закрывается — прощаться через него не буду");
+            }
+            if (brain != null) {
+                brain.interrupt();
+            }
+            // если Telegram закрывается сам, ждать от него подтверждения бессмысленно:
+            // ответа не будет, а ожидание длится полторы минуты на пустом месте
+            if (router.isTelegramClosing()) {
+                log.debug("Telegram закрывается сам — подтверждения не жду");
+            } else {
+                try {
+                    client.close();
+                } catch (RuntimeException e) {
+                    log.debug("Telegram закрылся не попрощавшись: {}", e.getClass().getSimpleName());
+                } catch (Exception e) {
+                    failure.set(e);
+                    return;
+                }
+            }
+            log.info("Всё сохранено, до встречи");
+        });
+        if (failure.get() != null) {
+            throw failure.get();
         }
-        log.info("Всё сохранено, до встречи");
     }
 }
